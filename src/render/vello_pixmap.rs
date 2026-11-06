@@ -118,6 +118,58 @@ impl VelloPixmapRenderer {
         // second time. Pixel density is the caller's choice via the constructor.
         let out_w = clamp_canvas(self.width as f64);
         let out_h = clamp_canvas(self.height as f64);
+        // The viewport equals the canvas, so `meet` centres the scene exactly as before and the
+        // region origin is zero — this path stays bit-identical to the pre-0.3.2 implementation.
+        let viewport = (f64::from(out_w), f64::from(out_h));
+        self.render_frame(scene, viewport, (0.0, 0.0), out_w, out_h)
+    }
+
+    /// Render only a rectangular region of the scene and return that region's bitmap.
+    ///
+    /// This is the incremental-rendering entry point: only pixels inside `region` are
+    /// rasterized, so a caller that owns a persistent full-frame buffer can refresh a small
+    /// damaged area instead of redrawing the whole window.
+    ///
+    /// * `viewport` — the **full** canvas size in device pixels. It is used only to compute the
+    ///   `preserveAspectRatio="xMidYMid meet"` fit, exactly like
+    ///   [`Self::render_scene_to_pixmap`]. Passing the region size here would *rescale* the
+    ///   scene instead of cropping it.
+    /// * `origin` — top-left corner of the region inside that full canvas, in device pixels.
+    ///   Should be integer-aligned: a fractional origin shifts the scene by a subpixel amount
+    ///   and shows up as anti-aliasing seams along the region border.
+    /// * `width` / `height` — region size in device pixels (clamped to vello_cpu's `u16` range).
+    ///
+    /// The returned [`crate::Pixmap`] is `width × height`, non-premultiplied RGBA8 — the same
+    /// format as [`Self::render_scene_to_pixmap`] — so callers can blit it at `origin` with a
+    /// straight copy. The scene background is filled across the whole region, which makes an
+    /// overwrite blit correct for opaque backgrounds.
+    pub fn render_scene_region(
+        &mut self,
+        scene: &Scene,
+        viewport: (f64, f64),
+        origin: (f64, f64),
+        width: u16,
+        height: u16,
+    ) -> Pixmap {
+        let out_w = clamp_canvas(f64::from(width));
+        let out_h = clamp_canvas(f64::from(height));
+        self.render_frame(scene, viewport, origin, out_w, out_h)
+    }
+
+    /// Shared implementation of [`Self::render_scene_to_pixmap`] and
+    /// [`Self::render_scene_region`].
+    ///
+    /// `out_w` / `out_h` are the canvas (= returned bitmap) size, `viewport` is the reference
+    /// size the `meet` fit maps the scene onto, and `origin` is the device-pixel offset of this
+    /// canvas inside the full frame (subtracted last, so it never influences scaling).
+    fn render_frame(
+        &mut self,
+        scene: &Scene,
+        viewport: (f64, f64),
+        origin: (f64, f64),
+        out_w: u16,
+        out_h: u16,
+    ) -> Pixmap {
         // Clear the previous frame's scene and state (including the transform stack, to avoid
         // residue after an abnormal interruption of the previous frame).
         if self.ctx.width() != out_w || self.ctx.height() != out_h {
@@ -143,21 +195,23 @@ impl VelloPixmapRenderer {
             self.ctx.fill_rect(&rect);
         }
 
-        // Scene coordinates (scene.width × scene.height) must map to the pixel canvas
-        // (out_w × out_h), with `scene.scale` acting as the pixel density — the exact contract
-        // of the SVG backend, where the output size is `width/height` and the drawing coordinate
-        // system is `viewBox = 输出尺寸 / scale`:
+        // Scene coordinates (scene.width × scene.height) must map to the pixel coordinates of
+        // the **full viewport**, with `scene.scale` acting as the pixel density — the exact
+        // contract of the SVG backend, where the output size is `width/height` and the drawing
+        // coordinate system is `viewBox = 输出尺寸 / scale`:
         //
-        //   1. scene → viewBox (out/scale), via `preserveAspectRatio="xMidYMid meet"`
+        //   1. scene → viewBox (viewport/scale), via `preserveAspectRatio="xMidYMid meet"`
         //      (uniform scale + centering; scaling by width alone would overflow / crop the
         //      vertical axis whenever the aspect ratios differ).
-        //   2. viewBox → canvas, uniformly by `scale`.
+        //   2. viewBox → device pixels, uniformly by `scale`.
+        //   3. device pixels → this canvas, by subtracting `origin` (a pure translate, so the
+        //      fit above stays independent of the region size).
         let density = if scene.scale.is_finite() && scene.scale > 0.0 {
             scene.scale
         } else {
             1.0
         };
-        let (vw, vh) = (out_w as f64 / density, out_h as f64 / density);
+        let (vw, vh) = (viewport.0 / density, viewport.1 / density);
         let (s, tx, ty) = if scene.width > 0.0 && scene.height > 0.0 {
             let s = (vw / scene.width).min(vh / scene.height);
             (
@@ -169,7 +223,9 @@ impl VelloPixmapRenderer {
             (1.0, 0.0, 0.0)
         };
         let fit = vello_cpu::kurbo::Affine::new([s, 0.0, 0.0, s, tx, ty]);
-        let base = vello_cpu::kurbo::Affine::scale(density) * fit;
+        let base = vello_cpu::kurbo::Affine::translate((-origin.0, -origin.1))
+            * vello_cpu::kurbo::Affine::scale(density)
+            * fit;
         self.ctx.set_transform(base);
         self.transform_stack.push(base);
         // Delegate the default traversal (sorting + Group recursion + node attributes + local
@@ -1162,6 +1218,140 @@ mod tests {
     /// 提取 pixmap 像素为 RGBA u8 数组（非预乘，用于比较）。
     fn pixels(pixmap: &Pixmap) -> Vec<u8> {
         pixmap.pixels().to_vec()
+    }
+
+    /// 覆盖 transform / opacity / clip（圆角）/ 圆角图元 / 半透明的 120×90 场景，
+    /// 用于 `render_scene_region` 与全窗渲染的一致性比较。
+    ///
+    /// 布局：圆角矩形占左上（x 6..60，含 translate(3,2)）；裁剪组 clip 到 (20,20)-(80,60)，
+    /// 其子矩形却延伸到 (110,70) → 右侧被裁掉，`x >= 84` 整列无内容。
+    fn scope_rich_scene() -> Scene {
+        let mut scene = Scene::new(120.0, 90.0).with_background(Color::rgb(0x10, 0x18, 0x20));
+
+        let translucent = SceneNode::new(Element::rounded_rect(
+            Rect::new(6.0, 6.0, 60.0, 40.0),
+            9.0,
+            FillStrokeStyle::fill(Color::rgba(0xd0, 0x40, 0x30, 0x9a)),
+        ))
+        .with_transform(Transform::translate(3.0, 2.0));
+
+        let overflowing = SceneNode::new(Element::rect(
+            Rect::new(20.0, 20.0, 110.0, 70.0),
+            FillStrokeStyle::fill(Color::rgba(0x30, 0x90, 0xe0, 0xcc)),
+        ));
+        let clipped = SceneNode::group(vec![overflowing])
+            .with_clip(Clip::rounded_rect(Rect::new(20.0, 20.0, 80.0, 60.0), 6.0))
+            .with_opacity(0.7);
+
+        scene.push_node(translucent);
+        scene.push_node(clipped);
+        scene
+    }
+
+    /// region == 全窗 ⇒ 与 `render_scene_to_pixmap` **逐字节相等**。
+    ///
+    /// 这是补丁的核心不变量：`origin = (0,0)`、`viewport = 画布尺寸` 时必须完全退化回原实现。
+    #[test]
+    fn region_equal_to_the_full_canvas_is_bit_identical() {
+        let scene = scope_rich_scene();
+        let mut renderer = VelloPixmapRenderer::new(120, 90);
+
+        let full = pixels(&renderer.render_scene_to_pixmap(&scene));
+        let region = renderer.render_scene_region(&scene, (120.0, 90.0), (0.0, 0.0), 120, 90);
+
+        assert_eq!((region.width(), region.height()), (120, 90));
+        assert_eq!(full, pixels(&region));
+    }
+
+    /// 子矩形 ⇒ 与全窗渲染的同一区域 **逐像素相等**（整数 origin，不缩放、不偏移）。
+    #[test]
+    fn region_matches_the_same_area_of_the_full_canvas() {
+        let scene = scope_rich_scene();
+        let (w, h) = (120u32, 90u32);
+        let (ox, oy, rw, rh) = (17u16, 11u16, 43u16, 29u16);
+
+        let mut renderer = VelloPixmapRenderer::new(w, h);
+        let full = pixels(&renderer.render_scene_to_pixmap(&scene));
+        let region = renderer.render_scene_region(
+            &scene,
+            (f64::from(w), f64::from(h)),
+            (f64::from(ox), f64::from(oy)),
+            rw,
+            rh,
+        );
+
+        assert_eq!(
+            (region.width(), region.height()),
+            (u32::from(rw), u32::from(rh))
+        );
+        let patch = pixels(&region);
+
+        // 面积抗锯齿的覆盖率量化依赖画布分块，因此把小画布的结果与全窗结果逐像素比较时，
+        // AA 边缘偶尔差 1 个 LSB（实测仅此一档）。偏移 / 缩放 / fit 复刻错误会产生几十以上
+        // 的差异，所以 1 LSB 的容差仍能抓住真正的 bug，同时不屏蔽实现细节。
+        let mut worst = 0u8;
+        let mut worst_at = (0usize, 0usize);
+        for y in 0..usize::from(rh) {
+            for x in 0..usize::from(rw) {
+                let src = ((usize::from(oy) + y) * w as usize + usize::from(ox) + x) * 4;
+                let dst = (y * usize::from(rw) + x) * 4;
+                for c in 0..4 {
+                    let diff = full[src + c].abs_diff(patch[dst + c]);
+                    if diff > worst {
+                        worst = diff;
+                        worst_at = (x, y);
+                    }
+                }
+            }
+        }
+        assert!(
+            worst <= 1,
+            "region pixel {worst_at:?} differs by {worst} (>1 LSB) from the full-canvas render"
+        );
+    }
+
+    /// 背景覆盖整个 region：内容全在 region 之外时，输出应全是背景色。
+    ///
+    /// 验证"背景按 region 尺寸填充"与"origin 只做平移"——任一处写错都会露出黑色或错位。
+    #[test]
+    fn region_paints_the_scene_background_across_the_whole_region() {
+        let mut scene = Scene::new(120.0, 90.0).with_background(Color::rgb(0x20, 0x40, 0x60));
+        scene.push(Element::rect(
+            Rect::new(2.0, 2.0, 10.0, 10.0),
+            FillStrokeStyle::fill(Color::rgb(0xff, 0x00, 0x00)),
+        ));
+
+        let mut renderer = VelloPixmapRenderer::new(120, 90);
+        let region = renderer.render_scene_region(&scene, (120.0, 90.0), (60.0, 40.0), 40, 30);
+
+        assert_eq!((region.width(), region.height()), (40, 30));
+        let patch = pixels(&region);
+        for (i, px) in patch.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(
+                px,
+                &[0x20, 0x40, 0x60, 0xff],
+                "region pixel {i} is not the background"
+            );
+        }
+    }
+
+    /// scope 不被绕过：clip 之外的区域只剩背景（region 渲染必须走完整的 scope 栈）。
+    #[test]
+    fn region_respects_clip_and_opacity() {
+        let scene = scope_rich_scene();
+        let mut renderer = VelloPixmapRenderer::new(120, 90);
+
+        // 裁剪框右边界 x=80，圆角矩形右缘 60+3=63 ⇒ (84, 4)-(104, 24) 内无任何内容
+        let region = renderer.render_scene_region(&scene, (120.0, 90.0), (84.0, 4.0), 20, 20);
+
+        let patch = pixels(&region);
+        for (i, px) in patch.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(
+                px,
+                &[0x10, 0x18, 0x20, 0xff],
+                "region pixel {i} outside the clip is not background"
+            );
+        }
     }
 
     /// 渲染并解码为 RGBA8（走 render_png 全链路，覆盖 PNG 编码）。
