@@ -5,6 +5,48 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] — 2026-11-06
+
+Minor release: incremental (region) rasterization for the vello_cpu backend, so a caller that
+owns a persistent full-frame buffer can refresh a damaged rectangle instead of redrawing the
+whole window.
+
+### Added
+
+- **`VelloPixmapRenderer::render_scene_region(scene, viewport, origin, width, height) -> Pixmap`.**
+  Rasterizes only the requested device-pixel region and returns that region's bitmap
+  (`width × height`, non-premultiplied RGBA8, same format as `render_scene_to_pixmap`), ready to
+  be blitted at `origin` with a straight copy.
+  - `viewport` is the **full** canvas size and is used only to compute the
+    `preserveAspectRatio="xMidYMid meet"` fit; passing the region size here would rescale the
+    scene instead of cropping it.
+  - `origin` is applied as the *last* transform step (`translate(-origin) * scale * fit`), so it
+    never influences scaling. It should be integer-aligned; a fractional origin shifts the scene
+    by a subpixel amount and shows up as anti-aliasing seams along the region border.
+  - The scene background is filled across the whole region, which makes an overwrite blit correct
+    for opaque backgrounds.
+  - `RenderContext` / `Resources` are reused as before, so glyph and atlas caches persist across
+    region renders.
+
+### Changed
+
+- `render_scene_to_pixmap` now delegates to a private `render_frame` that both entry points
+  share. Its behavior is **bit-identical** to 0.3.1 (`viewport` = canvas size, `origin` = 0);
+  all existing tests keep passing unchanged.
+
+### Tests
+
+- `render::vello_pixmap::tests::region_equal_to_the_full_canvas_is_bit_identical`
+- `render::vello_pixmap::tests::region_matches_the_same_area_of_the_full_canvas`
+  (allows ≤1 LSB per channel: area-AA coverage quantisation depends on canvas tiling, so a
+  region render can differ from the same area of a full-canvas render by one unit on AA edges)
+- `render::vello_pixmap::tests::region_paints_the_scene_background_across_the_whole_region`
+- `render::vello_pixmap::tests::region_respects_clip_and_opacity`
+
+### Docs
+
+- README dependency snippet updated from `0.2` to `0.3` (it was stale since the 0.3.0 release).
+
 ## [0.3.1] — 2026-10-16
 
 Patch release: cross-backend consistency fix for rotated text on the raster backend, plus a

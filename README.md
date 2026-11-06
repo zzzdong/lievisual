@@ -23,7 +23,7 @@ backends decide *how* — SVG, CPU-rasterized PNG, or (planned) GPU.
 
 ```toml
 [dependencies]
-lievisual = "0.2"
+lievisual = "0.3"
 ```
 
 ```rust
