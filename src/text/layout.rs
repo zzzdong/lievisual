@@ -137,14 +137,14 @@ impl TextRun {
     }
 }
 
-/// Per-line font metrics — mirrors Parley 0.12's `LineMetrics` (block-axis coords)
+/// Per-line font metrics — mirrors Parley 0.13's `LineMetrics` (block-axis coords)
 /// plus the font-level `cap_height` / `x_height` pulled from parley's `FontMetrics`.
 ///
 /// All block-axis fields are **relative to the line's top edge** (i.e.
 /// `parley_line_metrics.baseline - row_top_rel`, etc.), so consumers don't need
 /// to know the line's position within the layout.
 ///
-/// Parley 0.12 dropped `ascent` / `descent` from `LineMetrics`; they are now
+/// Parley 0.13 dropped `ascent` / `descent` from `LineMetrics`; they are now
 /// derivable as `baseline - content_block_min` and `content_block_max - baseline`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LineMetrics {

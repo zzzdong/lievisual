@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Upgraded `parley` 0.12 → 0.13 and `vello_cpu` 0.3 → 0.4 (both keep `kurbo` 0.13 / `peniko` 0.6,
+  so the direct `kurbo` dependency and public geometry types are unaffected).
+- Parley 0.13 renamed `Layout::align` to `set_alignment` and applies it during line breaking;
+  text layout now sets paragraph alignment **before** `break_all_lines` to preserve rendering.
+
 ## [0.3.2] — 2026-11-06
 
 Minor release: incremental (region) rasterization for the vello_cpu backend, so a caller that

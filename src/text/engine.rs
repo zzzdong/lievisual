@@ -136,12 +136,12 @@ fn build_rich_layout(
     }
 
     let mut layout = builder.build(&combined);
+    // Set alignment before line breaking (parley 0.13 applies it during break_all_lines).
+    // Center/Right align multi-line within the block, Justify adjusts letter spacing.
+    // The renderer's dx only positions the whole block relative to the anchor — the two
+    // are orthogonal.
+    set_parley_align(&mut layout, spans[0].style.align);
     layout.break_all_lines(max_width.map(|w| w as f32));
-    // Apply parley alignment according to the first span's align: Center/Right align
-    // multi-line within the block, Justify adjusts letter spacing during layout. The
-    // renderer's dx only positions the whole block relative to the anchor — the two are
-    // orthogonal.
-    apply_parley_align(&mut layout, spans[0].style.align);
 
     // Extract into a self-contained structure; extended attributes
     // (url/decoration/background/baseline_shift) are mapped onto each run by span byte
@@ -176,20 +176,24 @@ fn parley_line_height(lh: f64, font_size: f64) -> parley::style::LineHeight {
     parley::style::LineHeight::FontSizeRelative(factor)
 }
 
-/// Apply parley paragraph alignment according to alignment (Center/Right align lines
-/// within the block, Justify adjusts letter spacing).
+/// Set parley paragraph alignment (Center/Right align lines within the block, Justify
+/// adjusts letter spacing).
+///
+/// Parley 0.13 renamed `Layout::align` to `set_alignment`: it now records the alignment
+/// setting, which is applied when lines are broken. Call this **before**
+/// `break_all_lines`; setting it afterwards has no effect on the current lines.
 ///
 /// This is orthogonal to the renderer's anchor offset: parley handles alignment of lines
 /// **within the block**, while the renderer's dx positions the **whole block** relative
 /// to the anchor.
-fn apply_parley_align(layout: &mut parley::Layout<Color>, align: TextAlign) {
+fn set_parley_align(layout: &mut parley::Layout<Color>, align: TextAlign) {
     let p = match align {
         TextAlign::Left => parley::Alignment::Start,
         TextAlign::Center => parley::Alignment::Center,
         TextAlign::Right => parley::Alignment::End,
         TextAlign::Justify => parley::Alignment::Justify,
     };
-    layout.align(p, parley::AlignmentOptions::default());
+    layout.set_alignment(p, parley::AlignmentOptions::default());
 }
 
 /// Push the `TextStyle`'s typographic properties as the builder's defaults (shared by
@@ -310,7 +314,7 @@ pub fn layout_metrics(layout: &TextLayout) -> TextMetrics {
     let (ascent, descent, baseline, line_height) = match layout.lines.first() {
         Some(line) => {
             let m = line.metrics;
-            // Parley 0.12: derive ascent/descent from content block coords.
+            // Parley 0.13: derive ascent/descent from content block coords.
             let ascent = m.baseline - m.content_block_min;
             let descent = m.content_block_max - m.baseline;
             (
@@ -356,12 +360,13 @@ pub(crate) fn build_layout(
     push_text_style_defaults(&mut builder, style);
 
     let mut layout = builder.build(content);
+    // Set alignment before line breaking (parley 0.13 applies it during break_all_lines).
+    // Center/Right align multi-line within the block, Justify adjusts letter spacing.
+    // The renderer's dx only positions the whole block relative to the anchor — the two
+    // are orthogonal.
+    set_parley_align(&mut layout, style.align);
     // Max width is the wrap limit; pass None when unlimited.
     layout.break_all_lines(max_width.map(|w| w as f32));
-    // Apply parley alignment according to align: Center/Right align multi-line within
-    // the block, Justify adjusts letter spacing during layout. The renderer's dx only
-    // positions the whole block relative to the anchor — the two are orthogonal.
-    apply_parley_align(&mut layout, style.align);
 
     // Treat a plain string as a single span and extract into a self-contained structure.
     let span = RichSpan::new(content.to_string(), style.clone());
@@ -420,7 +425,7 @@ fn extract_lines_from_parley(
     for line in layout.lines() {
         let m = line.metrics();
 
-        // Parley 0.12: block-axis coords are absolute (relative to layout origin).
+        // Parley 0.13: block-axis coords are absolute (relative to layout origin).
         // Convert to line-relative offsets so consumers don't need row_top_rel.
         let baseline_rel = m.baseline - row_top_rel;
         let block_min_rel = m.block_min_coord - row_top_rel;

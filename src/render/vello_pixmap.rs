@@ -556,7 +556,7 @@ impl Renderer for VelloPixmapRenderer {
         );
 
         // 应用整体 opacity：预乘到 alpha 通道（frame 透明底，src-over 合成正确）。
-        // 位图以 **预乘 RGBA8 字节** 构造：vello_cpu 0.3 的 `Pixmap::from_parts` 收 `Vec<u8>`
+        // 位图以 **预乘 RGBA8 字节** 构造：vello_cpu 0.4 的 `Pixmap::from_parts` 收 `Vec<u8>`
         // （旧版收 `Vec<PremulRgba8>`），配合默认 `PixelMetadata`（已预乘 + 可能含透明）。
         let mut dest_pixels: Vec<u8> = vec![0u8; (frame_w * frame_h * 4) as usize];
         let src_pixels: Vec<[u8; 4]> = rgba
@@ -704,7 +704,7 @@ impl Renderer for VelloPixmapRenderer {
                     0,
                 );
                 self.ctx.set_paint(self.to_vello(&run.color));
-                // vello_cpu 0.3：`fill_glyphs` 返回 `Result`——个别字形失败时为 Err，
+                // vello_cpu 0.4：`fill_glyphs` 返回 `Result`——个别字形失败时为 Err，
                 // 但其余字形仍会绘制；这里按"尽力绘制"处理，忽略错误。
                 let _ = self
                     .ctx
