@@ -5,6 +5,182 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] — 2026-12-14
+
+首个把**后端契约**改为无状态的版本，同时修掉一批跨后端不一致缺陷、补齐栅格后端能力。
+
+### 一、无状态后端契约（Breaking）
+
+**Breaking**: the backend contract is now **stateless**, following the direction of vello's
+["stateless API"](https://github.com/linebender/vello/pull/2121) and tiny-skia. An implicit
+render context forced every backend to mirror the state it needed (transform stack, colour-matrix
+stack, aliasing stack) and made "forgot to set X" / "forgot to restore X" a whole class of bug —
+including the two cross-backend mismatches fixed in 0.4.0. State is now a value handed to each
+call.
+
+#### Changed (breaking)
+
+- **`Renderer` has no drawing state.** Every `draw_*` method takes an extra
+  `ctx: &DrawCtx` carrying the already-composed `transform` / `color_matrix` / `antialias`
+  (see below). Nothing is set on the backend beforehand.
+- **The nine `push_*/pop_*` pairs are gone** (`push_transform`, `push_opacity`, `push_blend`,
+  `push_mask`, `push_filter`, `push_clip`, `push_color_matrix`, `push_antialias`, `push_name`).
+  Compositing is a single pair: `push_composite(&Composite, &DrawCtx)` /
+  `pop_composite(&Composite, &DrawCtx)`; per-draw state never needs a scope.
+- **Traversal renamed and re-shaped**: `render_scene` → `render_scene_with_ctx(scene, ctx)` +
+  `render_children(nodes, ctx)` / `render_layer(layer, ctx)` / `render_node(node, ctx)` /
+  `render_content(node, ctx)` / `draw_element(element, ctx)`. `render_scene_ordered` is gone
+  (its job is `render_scene_with_ctx`, which also accepts the base transform).
+- Custom backends must now implement `draw_image` + `push_composite` / `pop_composite`
+  explicitly; the geometry `draw_*` methods keep their `BezPath`-based default implementations
+  (now with a `ctx` parameter).
+
+#### Added
+
+- **`render::DrawCtx`** — `{ transform, color_matrix, antialias }`, all absolutely composed.
+  Convenience builders: `DrawCtx::IDENTITY`, `with_node`, `with_transform`, `with_color_matrix`,
+  `with_antialias`, `affine()`, `paint_color()`. `Copy`, so passing it down the tree is free.
+- **`render::Composite`** — the compositing half of a node scope: `{ clip, opacity, blend_mode,
+  mask, filter, name }` plus `is_identity()`. Built from the IR with `NodeScope::composite()`,
+  so `SceneNode` / `Layer` keep exactly one description of their attributes.
+- `VelloPixmapRenderer::begin_frame` (reset + background + base transform) and
+  `canvas_request` are now explicit helpers; `render_scene` reuses them, so
+  `Scene::render(&mut raster_renderer)` produces a correctly set-up frame too.
+
+#### Fixed / simplified
+
+- The raster backend no longer keeps `transform_stack` / `color_matrices` / `antialias_stack`;
+  the SVG backend no longer keeps a colour-matrix or aliasing stack, and no longer emits
+  `<g transform>` wrappers — each shape carries its own accumulated `transform="matrix(…)"`
+  (`clipPath` / `mask` content is transformed with the same matrix, so geometry and clip stay in
+  one space, including the sweep-gradient wedge overlay).
+- Text drawing no longer derives its base transform from a stack: `draw_text` composes
+  `ctx.affine() ∘ text_transform` and adds `TextLine::bounds.min_y()` per line, which
+  structurally removes the multi-line class of bug.
+- Colour-matrix baking is now a single expression (`ctx.paint_color(c)`) shared by both backends;
+  `push_color_matrix`'s stack reversal is gone.
+
+#### Docs
+
+- `design-lievisual.md` gains principle 1b ("stateless backend contract") and documents the
+  split: `transform` / `color_matrix` / `antialias` → `DrawCtx`, the rest → `Composite`.
+- `api-overview.md`, `lib.rs` and both backend module docs updated; `scene::NodeScope` documents
+  why it is *not* pushed as a stack any more.
+- New regression tests lock the contract: `DrawCtx` child-first composition, "transform is an
+  attribute, not a `<g>`", balanced composite groups, and text merging rotation with the node
+  transform into one attribute.
+
+### 二、栅格设置透传 / 逐图元混合 / clip 零拷贝
+
+对照 vello 的无状态 API 改造（#2144 / #2121）补齐三项能力缺口。详见
+`docs/roadmap-lievisual.md` §5 与 `docs/vello-stateless-migration.md`。
+
+#### Added
+
+- **逐图元混合（per-shape blend）**：`FillStrokeStyle::blend: Option<BlendMode>` +
+  `with_blend(..)` / `effective_blend()`。
+  - SVG：把该图元包进 `<g style="mix-blend-mode:…">`（对单个元素应用 CSS 混合）；
+  - 栅格：绘制前设置画笔混合模式、绘制后复位（`vello_cpu` 0.6 起该值随 `Paint` 传入，届时可删掉复位）。
+  - 与节点级 `blend_mode`（隔离合成，整棵子树先合成再混）语义不同，字段文档已写明边界：
+    描边居中压在填充上时逐笔混合会把描边再混一次；Porter-Duff 算子仅栅格端支持。
+- **栅格调优入口**（`VelloPixmapRenderer`）：`with_threads(n)`、`with_quality(RenderQuality)`、
+  `with_hint_cache(n)`；新增 cargo feature `multithreading`（`vello_cpu/multithreading`）与
+  `raster-quality`（`vello_cpu/f32_pipeline`）。`RenderQuality::Quality` 在未开启
+  `raster-quality` 时**优雅退化为** `Speed`，不会 panic。
+- `Clip::to_bezpath_into(&mut BezPath)`：写入调用方缓冲，供栅格端复用 `clip_scratch`，
+  消除「每个复合作用域分配一个 `BezPath`」。
+
+#### Changed (breaking)
+
+- `FillStrokeStyle` 新增 `blend` 字段 ⇒ 使用结构体字面量构造它的下游代码需补 `blend: None`
+  （或改用 `FillStrokeStyle::fill/..::stroke` + `with_blend(..)`）。`Default` 语义不变。
+
+#### Fixed
+
+- 开启 `multithreading` feature 后光栅化会 panic（上游要求 rasterize 前 `flush()`）：`render_frame`
+  与 `build_mask` 现在都先 `flush()`（单线程为 no-op）。
+
+#### Verified
+
+- 310 单测 + 8 doctest 全绿（默认 feature 与 `multithreading,raster-quality` 两种组合均通过）。
+  新增回归：逐图元混合在栅格端"混合后复位、不污染后续图元"、
+  SVG 端"只包裹该图元且 `<g>` 配平 / Porter-Duff 退化不包裹"、`with_quality/with_threads/
+  with_hint_cache` 在默认档位下逐字节不变、`Quality` 缺 feature 时可渲染、`to_bezpath_into`
+  复用缓冲会清空旧内容、手绘 pass 拆分图元后保留逐图元混合。
+
+### 三、审查修复与硬化
+
+Correctness + hardening release, driven by a full architecture/code review. Two silent
+cross-backend bugs are fixed, the text pipeline no longer copies fonts, and the `Renderer`
+trait can no longer silently drop content.
+
+#### Fixed
+
+- **Multi-line text overlapped on the raster backend.** Glyph coordinates are *line-relative*
+  (the line's own offset lives only in `TextLine::bounds`), but `VelloPixmapRenderer::draw_text`
+  never added it, so every line was drawn on the first line's baseline — a wrapped paragraph
+  collapsed into one band of ink while the SVG backend (`<tspan dy>`) split it correctly. Each
+  line now gets its own transform. Added a raster regression test (3 lines → 3 ink bands).
+- **`fit_scene` composed the fit *inside* a layer's own transform.** `t.then(&fit)` puts the
+  layer transform on the outside, so as soon as the two do not commute (a layer `translate`
+  combined with a fit `scale`) the content landed off-canvas. The fit is now applied after the
+  layer transform (`fit.then(&t)`), matching the default-layer group wrapper.
+- **`font_index` was dropped on the raster path**: every glyph run was drawn with
+  `FontData::new(.., 0)`, so a `ttc` / `otc` collection used the wrong face. The run's actual
+  index is passed through.
+- **SVG output could be invalid XML**: control characters that XML 1.0 forbids (C0 controls
+  other than tab / LF / CR, U+FFFE / U+FFFF) were emitted verbatim and made the whole document
+  unparseable. They are replaced with U+FFFD.
+- `VelloPixmapRenderer::new(0, 0)` now falls back to the scene size, like
+  `SvgRenderer::new(0.0, 0.0)`, instead of silently producing a 1×1 bitmap.
+
+#### Changed
+
+- **`TextRun::font_data` is a `parley::fontique::Blob<u8>`** (internally `Arc`-shared) instead
+  of `Arc<Vec<u8>>`. Callers that need the bytes use `blob.data()` / `&*blob`. The raster
+  backend caches `peniko::FontData` per blob id, so a font is neither copied per run nor
+  re-parsed per frame (previously every `draw_text` deep-copied the whole font file).
+- **`Renderer` scope / content methods no longer have empty default implementations**
+  (`draw_image`, `push_transform`, `push_opacity`, `push_blend`, `push_mask`, `push_filter`,
+  `push_clip`, `push_color_matrix`, `push_antialias` and their `pop_*`). A backend that forgets
+  one now fails to compile instead of silently dropping opacity / clip / blend / filters /
+  images. `push_name` / `pop_name` keep the empty default.
+- **`compute_text_offset` is now a single definition**: its vertical component delegates to
+  `TextBaseline::anchor_offset`, the same function both backends and `fit::scene_bounds` use.
+  `Middle` / `Bottom` therefore shift slightly (they used cap bounds / logical bounds before,
+  diverging from what was actually drawn).
+- `Transform::then` documentation corrected: it applies **`rhs` first, then `self`**
+  (`self · rhs`), i.e. Canvas ordering when called as `cur.then(&next)`. Note that
+  `ColorMatrix::then` composes the other way round. Added a doc test.
+
+#### Added
+
+- `VelloPixmapRenderer::resize(width, height)` — change the canvas while keeping the font /
+  glyph-atlas caches (previously a resize required a new renderer).
+- `Pixmap::try_to_png()` — non-panicking PNG encoding (`to_png` remains the panicking
+  convenience).
+- `Element::refresh_layout()` — re-typesets `Element::Text` after its public `spans` / `style`
+  fields were mutated, so the raster (layout-driven) and SVG (`spans`-driven) paths cannot
+  silently diverge.
+- `render::raster` module: the pure pixel helpers (premultiply / unpremultiply, vello bitmap ↔
+  RGBA8, separable resampling) moved out of the rasterization backend and are covered by unit
+  tests.
+- `SvgRenderer` caches the PNG `data:` URI per bitmap, so an image reused by many elements (or
+  as a tiled fill) is encoded once instead of once per element.
+
+#### Upgraded
+
+- `parley` 0.14, `vello_cpu` 0.5 (kurbo 0.13 / peniko 0.6 unchanged). `CHANGELOG` and the design
+  document now state the versions that the manifest actually pins.
+
+### 下一步（0.5.0 计划）
+
+把 `src/render/vello_pixmap.rs` 适配层切换到 `vello_cpu` 的**无状态接口**
+（`fill_path(path, fill, paint, transform, mask)` / `push_layer(Layer, transform)` /
+`Paint::with_transform` / `RenderSettings::aliasing_threshold`），之后再发布 0.5.0。
+迁移清单、逐行映射与风险（渐变坐标随形状变换、逐节点 AA 降级为整帧、`flush` 要求）见
+`docs/vello-stateless-migration.md`，代码中对应 7 处 `NOTE(vello-0.6)` 标记。
+
 ## [0.3.3] — 2026-11-18
 
 Patch release: refresh the text-layout and CPU-raster backends to the latest published `parley`
