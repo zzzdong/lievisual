@@ -478,10 +478,17 @@ pub fn fit_scene(scene: &mut Scene, opts: FitOptions) -> bool {
         return true;
     }
 
+    // `scale` first, then the offset (`translate`, i.e. `b` in `a.then(&b)`, is applied first).
     let fit = Transform::translate(offset_x, offset_y).then(&Transform::scale(scale));
 
-    // Wrap the default layer; each named layer gets the transform composed onto its own
-    // (layer-local transform first, then the fit), so layers and default nodes stay aligned.
+    // Wrap the default layer; each named layer gets the fit composed **outside** its own
+    // transform. A layer transform is applied outside its nodes (`Renderer::render_layer`),
+    // so keeping the fit on the outside reproduces the default-layer group wrapper exactly:
+    //   default layer: fit(node_t(p))     named layer: fit(layer_t(node_t(p)))
+    // `a.then(&b)` applies `b` first, so "apply `t`, then `fit`" is `fit.then(&t)` — the
+    // opposite order (`t.then(&fit)`) puts the fit *inside* the layer transform, which lands
+    // the content off-canvas as soon as the two transforms do not commute (e.g. a layer
+    // translate combined with a fit scale).
     if !scene.nodes.is_empty() {
         let children = std::mem::take(&mut scene.nodes);
         scene
@@ -490,7 +497,7 @@ pub fn fit_scene(scene: &mut Scene, opts: FitOptions) -> bool {
     }
     for layer in &mut scene.layers {
         layer.transform = Some(match layer.transform.take() {
-            Some(t) => t.then(&fit),
+            Some(t) => fit.then(&t),
             None => fit,
         });
     }
@@ -530,6 +537,7 @@ mod tests {
         let el = Element::rect(
             Rect::new(0.0, 0.0, 100.0, 100.0),
             FillStrokeStyle {
+                blend: None,
                 fill: None,
                 stroke: Some(Stroke::new(Color::BLACK, 10.0)),
             },
@@ -842,6 +850,37 @@ mod tests {
         let b = scene_bounds(&s).unwrap();
         assert!((b.min_x() - 5.0).abs() < 1e-6, "got {b:?}");
         assert!((b.min_y() - 5.0).abs() < 1e-6, "got {b:?}");
+    }
+
+    /// 缺陷回归：图层变换与 fit 的复合顺序。
+    ///
+    /// 图层 transform 作用在节点**之外**（`Renderer::render_layer`），所以 fit 必须复合在它
+    /// **外面**：`fit ∘ layer_t`。此前写成 `layer_t ∘ fit`（`t.then(&fit)`），两者在纯平移时
+    /// 恰好可交换所以看不出来；一旦带缩放（这里 `max_width` 触发 scale=0.5）内容就会整体飞出
+    /// 画布。
+    #[test]
+    fn fit_applies_outside_the_layer_transform() {
+        let mut s = Scene::new(0.0, 0.0);
+        let mut layer = Layer::new("shifted").with_transform(Transform::translate(100.0, 0.0));
+        layer.push(rect_node(0.0, 0.0, 10.0, 10.0));
+        s.push_layer(layer);
+
+        // 内容 10pt 宽 → scale = 5/10 = 0.5，画布 5×5。
+        fit_scene(
+            &mut s,
+            FitOptions::new().with_max_width(5.0).with_max_height(5.0),
+        );
+        assert!((s.width - 5.0).abs() < 1e-9, "canvas = {}", s.width);
+
+        let b = scene_bounds(&s).expect("内容仍在画布内");
+        assert!(
+            (b.min_x()).abs() < 1e-6 && (b.max_x() - 5.0).abs() < 1e-6,
+            "拟合后内容应落在 0..5，实际 {b:?}"
+        );
+        assert!(
+            (b.min_y()).abs() < 1e-6 && (b.max_y() - 5.0).abs() < 1e-6,
+            "拟合后内容应落在 0..5，实际 {b:?}"
+        );
     }
 
     /// 缺陷回归：文本块顶必须按真实 alphabetic baseline 定位，而不是 `h*0.8` 近似。

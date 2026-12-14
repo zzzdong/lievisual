@@ -8,21 +8,24 @@
 //! - Text → `<text>` element (no parley dependency; the `layout` field is ignored, the browser
 //!   does the typesetting).
 //!
-//! Transforms are realized via `<g transform="...">`, decoupled from a backend state stack; a
-//! node's `opacity` / `name` are emitted as `<g opacity>` / `<g id>`; the scene's `title` /
+//! **Stateless**: the accumulated transform arrives per element in [`DrawCtx`] and is written as
+//! an attribute on that element (`transform="matrix(…)"`), so there is no `<g transform>` state
+//! stack — nested groups only appear for a [`Composite`] scope (`<g clip-path>` / `<g filter>` /
+//! `<g opacity>` / `<g style="mix-blend-mode">` / `<g mask>` / `<g id>`). The scene's `title` /
 //! `description` / `scale` are captured at [`Renderer::render_scene`].
 //!
 //! Gradients uniformly use `gradientUnits="userSpaceOnUse"` (user coordinates, consistent with
 //! the IR's absolute coordinates).
 
 use crate::geometry::{Color, Point, Rect, Transform, Vec2};
-use crate::render::Renderer;
+use crate::render::{Composite, DrawCtx, Renderer};
 use crate::scene::{
     BlendMode, ColorMatrix, Fill, FillStrokeStyle, GradientSpread, GradientStop, LineCap, LineJoin,
     LinearGradient, Scene, SketchFill, SketchFillStyle, Stroke, SweepGradient,
 };
 use crate::text::TextStyle;
 use kurbo::Shape as _;
+use std::collections::HashMap;
 use std::fmt::Write;
 
 /// 根节点 `width` / `height` 的写法 —— 即 SVG **视口**尺寸的来源。
@@ -58,14 +61,16 @@ pub struct SvgRenderer {
     filter_id: usize,
     /// Id counter for `<pattern>`s built from tiled images.
     image_id: usize,
-    /// Composed colour-matrix stack: the last entry is baked into every paint colour emitted.
-    color_matrices: Vec<ColorMatrix>,
-    /// Anti-aliasing stack: the top value is the active setting (`true` = anti-aliased).
-    antialias_stack: Vec<bool>,
     /// Hand-drawn fill patterns already emitted: index = `sk{n}` id, deduplicated by value so
     /// a hundred same-coloured cells share one `<pattern>`. Keyed by the active colour matrix too,
     /// since the tile's ink is baked with it.
     patterns: Vec<(SketchFill, ColorMatrix)>,
+    /// 位图 → `data:` URI 缓存（PNG 编码 + base64 只做一次）。
+    ///
+    /// key = (像素缓冲首地址, 宽, 高)：缓存值里存着 `Pixmap` 的克隆，因此这些地址在整个
+    /// 渲染过程中一直存活，不会被别的缓冲复用 → key 不会串号。同一张图被多个元素 / 平铺
+    /// 填充复用时，省掉重复的 PNG 编码（每张都是几十到几百 KB）。
+    image_uris: HashMap<(usize, u32, u32), (crate::Pixmap, String)>,
     title: Option<String>,
     description: Option<String>,
     /// `None` → fall back to [`Scene::scale`]; an explicit renderer value wins.
@@ -92,9 +97,8 @@ impl SvgRenderer {
             mask_id: 0,
             filter_id: 0,
             image_id: 0,
-            color_matrices: Vec::new(),
-            antialias_stack: Vec::new(),
             patterns: Vec::new(),
+            image_uris: HashMap::new(),
             title: None,
             description: None,
             scale: None,
@@ -241,19 +245,20 @@ impl Renderer for SvgRenderer {
             self.background = Some(scene.background);
         }
         // Size fallback: treat `scene.width/height` as the **logical** size and multiply by
-        // `scale` to get the output size — i.e. `new(0.0, 0.0)` behaves exactly like the
-        // pre-existing "scale enlarges the export" behaviour, while an explicit size is honoured
-        // verbatim as the output size.
+        // `scale` to get the output size.
         if self.width <= 0.0 {
             self.width = scene.width * scale;
         }
         if self.height <= 0.0 {
             self.height = scene.height * scale;
         }
-        self.render_scene_ordered(scene);
+        // The SVG user space *is* the viewBox (the root element carries `scale`), so the base
+        // drawing state is the identity — nothing to set up here.
+        self.render_scene_with_ctx(scene, &DrawCtx::IDENTITY);
     }
 
-    fn draw_rect(&mut self, rect: Rect, style: &FillStrokeStyle) {
+    fn draw_rect(&mut self, rect: Rect, style: &FillStrokeStyle, ctx: &DrawCtx) {
+        let opened = self.begin_blend(style);
         let mut el = String::new();
         let _ = write!(
             el,
@@ -263,50 +268,70 @@ impl Renderer for SvgRenderer {
             rect.width(),
             rect.height()
         );
-        self.apply_fill_stroke(&mut el, style, rect);
-        let _ = writeln!(el, "/>");
+        self.apply_fill_stroke(&mut el, style, rect, ctx);
+        let tf = self.tf_attr(ctx);
+        el.push_str(&tf);
+        el.push_str("/>\n");
         self.buf.push_str(&el);
+        self.end_blend(opened);
     }
 
-    fn draw_circle(&mut self, center: Point, radius: f64, style: &FillStrokeStyle) {
+    fn draw_circle(&mut self, center: Point, radius: f64, style: &FillStrokeStyle, ctx: &DrawCtx) {
+        let opened = self.begin_blend(style);
         let mut el = String::new();
         let _ = write!(
             el,
             r#"<circle cx="{:.2}" cy="{:.2}" r="{:.2}" "#,
             center.x, center.y, radius
         );
-        self.apply_fill_stroke(&mut el, style, square_bbox(center, radius));
-        let _ = writeln!(el, "/>");
+        self.apply_fill_stroke(&mut el, style, square_bbox(center, radius), ctx);
+        el.push_str(&self.tf_attr(ctx));
+        el.push_str("/>\n");
         self.buf.push_str(&el);
+        self.end_blend(opened);
     }
 
-    fn draw_ellipse(&mut self, center: Point, radii: Vec2, rotation: f64, style: &FillStrokeStyle) {
+    fn draw_ellipse(
+        &mut self,
+        center: Point,
+        radii: Vec2,
+        rotation: f64,
+        style: &FillStrokeStyle,
+        ctx: &DrawCtx,
+    ) {
+        let opened = self.begin_blend(style);
         let mut el = String::new();
         let _ = write!(
             el,
             r#"<ellipse cx="{:.2}" cy="{:.2}" rx="{:.2}" ry="{:.2}" "#,
             center.x, center.y, radii.x, radii.y
         );
-        if rotation != 0.0 {
-            let _ = write!(
-                el,
-                r#"transform="rotate({:.2} {:.2} {:.2})" "#,
-                rotation.to_degrees(),
-                center.x,
-                center.y
-            );
-        }
         // A rotated ellipse is covered by the square around its larger semi-axis.
         self.apply_fill_stroke(
             &mut el,
             style,
             square_bbox(center, radii.x.abs().max(radii.y.abs())),
+            ctx,
         );
-        let _ = writeln!(el, "/>");
+        // Local rotation about the centre, then the accumulated transform.
+        let tf = if rotation != 0.0 {
+            self.tf_attr_rotated(ctx, rotation.to_degrees(), center.x, center.y)
+        } else {
+            self.tf_attr(ctx)
+        };
+        el.push_str(&tf);
+        el.push_str("/>\n");
         self.buf.push_str(&el);
+        self.end_blend(opened);
     }
 
-    fn draw_rounded_rect(&mut self, rect: Rect, radius: f64, style: &FillStrokeStyle) {
+    fn draw_rounded_rect(
+        &mut self,
+        rect: Rect,
+        radius: f64,
+        style: &FillStrokeStyle,
+        ctx: &DrawCtx,
+    ) {
         // Consistent with the PNG backend: derive non-negative width/height from the geometry
         // bounds (a Rect may have min > max).
         let (x, y) = (
@@ -315,51 +340,59 @@ impl Renderer for SvgRenderer {
         );
         let w = (rect.max_x() - rect.min_x()).abs();
         let h = (rect.max_y() - rect.min_y()).abs();
+        let opened = self.begin_blend(style);
         let mut el = String::new();
         let _ = write!(
             el,
             r#"<rect x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}" rx="{:.2}" "#,
             x, y, w, h, radius
         );
-        self.apply_fill_stroke(&mut el, style, Rect::new(x, y, x + w, y + h));
-        let _ = writeln!(el, "/>");
+        self.apply_fill_stroke(&mut el, style, Rect::new(x, y, x + w, y + h), ctx);
+        el.push_str(&self.tf_attr(ctx));
+        el.push_str("/>\n");
         self.buf.push_str(&el);
+        self.end_blend(opened);
     }
 
-    fn draw_line(&mut self, start: Point, end: Point, style: &Stroke) {
+    fn draw_line(&mut self, start: Point, end: Point, style: &Stroke, ctx: &DrawCtx) {
         let mut el = String::new();
         let _ = write!(
             el,
             r#"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" "#,
             start.x, start.y, end.x, end.y
         );
-        self.apply_stroke_only(&mut el, style);
-        let _ = writeln!(el, "/>");
+        self.apply_stroke_only(&mut el, style, ctx);
+        el.push_str(&self.tf_attr(ctx));
+        el.push_str("/>\n");
         self.buf.push_str(&el);
     }
 
-    fn draw_polyline(&mut self, points: &[Point], style: &Stroke) {
+    fn draw_polyline(&mut self, points: &[Point], style: &Stroke, ctx: &DrawCtx) {
         let pts: Vec<String> = points
             .iter()
             .map(|p| format!("{:.2},{:.2}", p.x, p.y))
             .collect();
         let mut el = String::new();
         let _ = write!(el, r#"<polyline points="{}" "#, pts.join(" "));
-        self.apply_stroke_only(&mut el, style);
-        let _ = writeln!(el, "/>");
+        self.apply_stroke_only(&mut el, style, ctx);
+        el.push_str(&self.tf_attr(ctx));
+        el.push_str("/>\n");
         self.buf.push_str(&el);
     }
 
-    fn draw_polygon(&mut self, points: &[Point], style: &FillStrokeStyle) {
+    fn draw_polygon(&mut self, points: &[Point], style: &FillStrokeStyle, ctx: &DrawCtx) {
         let pts: Vec<String> = points
             .iter()
             .map(|p| format!("{:.2},{:.2}", p.x, p.y))
             .collect();
+        let opened = self.begin_blend(style);
         let mut el = String::new();
         let _ = write!(el, r#"<polygon points="{}" "#, pts.join(" "));
-        self.apply_fill_stroke(&mut el, style, points_bbox(points));
-        let _ = writeln!(el, "/>");
+        self.apply_fill_stroke(&mut el, style, points_bbox(points), ctx);
+        el.push_str(&self.tf_attr(ctx));
+        el.push_str("/>\n");
         self.buf.push_str(&el);
+        self.end_blend(opened);
     }
 
     fn draw_arc(
@@ -369,12 +402,14 @@ impl Renderer for SvgRenderer {
         start_angle: f64,
         sweep_angle: f64,
         style: &Stroke,
+        ctx: &DrawCtx,
     ) {
         let d = arc_path_d(center, radii, start_angle, sweep_angle, false);
         let mut el = String::new();
         let _ = write!(el, r#"<path d="{}" "#, d);
-        self.apply_stroke_only(&mut el, style);
-        let _ = writeln!(el, "/>");
+        self.apply_stroke_only(&mut el, style, ctx);
+        el.push_str(&self.tf_attr(ctx));
+        el.push_str("/>\n");
         self.buf.push_str(&el);
     }
 
@@ -385,6 +420,7 @@ impl Renderer for SvgRenderer {
         start_angle: f64,
         sweep_angle: f64,
         style: &FillStrokeStyle,
+        ctx: &DrawCtx,
     ) {
         let d = arc_path_d(
             center,
@@ -393,14 +429,23 @@ impl Renderer for SvgRenderer {
             sweep_angle,
             true,
         );
+        let opened = self.begin_blend(style);
         let mut el = String::new();
         let _ = write!(el, r#"<path d="{}" "#, d);
-        self.apply_fill_stroke(&mut el, style, square_bbox(center, radius));
-        let _ = writeln!(el, "/>");
+        self.apply_fill_stroke(&mut el, style, square_bbox(center, radius), ctx);
+        el.push_str(&self.tf_attr(ctx));
+        el.push_str("/>\n");
         self.buf.push_str(&el);
+        self.end_blend(opened);
     }
 
-    fn draw_path(&mut self, path: &kurbo::BezPath, style: &FillStrokeStyle, closed: bool) {
+    fn draw_path(
+        &mut self,
+        path: &kurbo::BezPath,
+        style: &FillStrokeStyle,
+        closed: bool,
+        ctx: &DrawCtx,
+    ) {
         let d = if closed {
             let mut p = path.clone();
             p.close_path();
@@ -408,11 +453,14 @@ impl Renderer for SvgRenderer {
         } else {
             path.to_svg()
         };
+        let opened = self.begin_blend(style);
         let mut el = String::new();
         let _ = write!(el, r#"<path d="{}" "#, d);
-        self.apply_fill_stroke(&mut el, style, path.bounding_box());
-        let _ = writeln!(el, "/>");
+        self.apply_fill_stroke(&mut el, style, path.bounding_box(), ctx);
+        el.push_str(&self.tf_attr(ctx));
+        el.push_str("/>\n");
         self.buf.push_str(&el);
+        self.end_blend(opened);
     }
 
     fn draw_gradient_path(
@@ -420,19 +468,20 @@ impl Renderer for SvgRenderer {
         path: &kurbo::BezPath,
         gradient: &LinearGradient,
         stroke: Option<&Stroke>,
+        ctx: &DrawCtx,
     ) {
         let mut p = path.clone();
         p.close_path();
         let d = p.to_svg();
-        let matrix = self.current_color_matrix();
-        let fill = self.linear_gradient_fill(gradient, matrix);
+        let fill = self.linear_gradient_fill(gradient, ctx);
         let mut el = String::new();
         let _ = write!(el, r#"<path d="{d}""#);
         el.push_str(&fill);
         if let Some(s) = stroke {
-            self.append_stroke(&mut el, s);
+            self.append_stroke(&mut el, s, ctx);
         }
-        let _ = writeln!(el, "/>");
+        el.push_str(&self.tf_attr(ctx));
+        el.push_str("/>\n");
         self.buf.push_str(&el);
     }
 
@@ -442,6 +491,7 @@ impl Renderer for SvgRenderer {
         position: Point,
         style: &TextStyle,
         layout: Option<&crate::text::TextLayout>,
+        ctx: &DrawCtx,
     ) {
         // SVG uses a native <text> element, typeset by the browser; layout is used only for the
         // background rectangle's exact dimensions. Plain text is derived by concatenating spans,
@@ -450,9 +500,9 @@ impl Renderer for SvgRenderer {
         // A pre-laid-out layout provides the text block's exact dimensions.
         //
         // `Element::text` / `Element::rich_text` typeset eagerly, so the normal path always has
-        // one. The `None` branch is only a fallback for a hand-built `Element::Text { layout: None
-        // }` and is a **coarse `font_size`-based approximation** — it can overshoot the block
-        // width by ~20%, so do not rely on it for background rectangles.
+        // one. The `None` branch is only a fallback for a hand-built
+        // `Element::Text { layout: None }` and is a **coarse `font_size`-based approximation** —
+        // it can overshoot the block width by ~20%, so do not rely on it for background rects.
         let metrics = layout.map(crate::text::layout_metrics);
         // Anchor: text-anchor (horizontal, maps to align) + dominant-baseline (vertical, maps to
         // baseline).
@@ -488,15 +538,11 @@ impl Renderer for SvgRenderer {
             crate::text::FontStyle::Italic => "italic",
             crate::text::FontStyle::Oblique => "oblique",
         };
+        // Transform: this element's own rotation about the anchor, then the accumulated transform.
         let rot = if style.rotation != 0.0 {
-            format!(
-                r#" transform="rotate({:.2} {:.2} {:.2})""#,
-                style.rotation.to_degrees(),
-                position.x,
-                position.y
-            )
+            self.tf_attr_rotated(ctx, style.rotation.to_degrees(), position.x, position.y)
         } else {
-            String::new()
+            self.tf_attr(ctx)
         };
         let lh = match style.line_height {
             Some(h) => format!(r#" style="line-height:{:.2}""#, h),
@@ -537,9 +583,8 @@ impl Renderer for SvgRenderer {
             String::new()
         };
         // Text background (inline highlight): prefer the pre-laid-out layout's exact width/height;
-        // fall back to an approximation without layout.
-        // width = metrics.width (with layout) or char_count*0.6*font-size; height = metrics.height
-        // or font-size*1.3.
+        // fall back to an approximation without layout. Drawn through the regular rect path so
+        // the accumulated transform is applied exactly once.
         if let Some(bg) = style.background_color {
             let (w, h) = match &metrics {
                 Some(m) => (m.width, m.height),
@@ -551,28 +596,19 @@ impl Renderer for SvgRenderer {
                     )
                 }
             };
-            // The background rectangle aligns with the text-block top, consistent with the vello
-            // backend.
             let rx = position.x;
-            let ry = block_top_y;
+            let ry = block_top_y - style.baseline_shift;
             // For right alignment, the background extends leftward.
             let bx = match style.align {
                 crate::text::TextAlign::Right => rx - w,
                 crate::text::TextAlign::Center => rx - w / 2.0,
                 crate::text::TextAlign::Left | crate::text::TextAlign::Justify => rx,
             };
-            let mut bg_el = String::new();
-            let _ = write!(
-                bg_el,
-                r#"<rect x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}""#,
-                bx,
-                ry - style.baseline_shift,
-                w,
-                h
+            self.draw_rect(
+                Rect::new(bx, ry, bx + w, ry + h),
+                &crate::scene::FillStrokeStyle::fill(bg),
+                ctx,
             );
-            bg_el.push_str(&self.color_attr("fill", bg));
-            bg_el.push_str("/>\n");
-            self.buf.push_str(&bg_el);
         }
         let mut el = String::new();
         let _ = write!(
@@ -587,7 +623,7 @@ impl Renderer for SvgRenderer {
             fstyle,
             style.font_weight.value(),
         );
-        el.push_str(&self.color_attr("fill", style.color));
+        el.push_str(&self.color_attr("fill", style.color, ctx));
         el.push_str(&fwidth);
         el.push_str(&letter);
         el.push_str(&deco);
@@ -599,7 +635,8 @@ impl Renderer for SvgRenderer {
             // Rich text: emit one line-`<tspan>` per physical line and one style-`<tspan>`
             // per span fragment, so per-span color / size / weight / family and explicit
             // `\n` breaks survive (a single flat `<text>` cannot express them).
-            el.push_str(&self.rich_text_tspans(spans, position.x, style, metrics.as_ref()));
+            let body = self.rich_text_tspans(spans, position.x, style, metrics.as_ref(), ctx);
+            el.push_str(&body);
         } else {
             // Single span without line breaks: keep the flat text output (no tspan).
             el.push_str(&escape_text(&content));
@@ -608,10 +645,10 @@ impl Renderer for SvgRenderer {
         self.buf.push_str(&el);
     }
 
-    fn draw_image(&mut self, image: &crate::SceneImage, frame: Rect, opacity: f64) {
+    fn draw_image(&mut self, image: &crate::SceneImage, frame: Rect, opacity: f64, ctx: &DrawCtx) {
         // Bitmap → PNG encode → data: URI (base64), output as <image>, the browser decodes it
         // and applies object-fit.
-        let data_uri = image_data_uri(&image.pixmap);
+        let data_uri = self.image_data_uri(&image.pixmap);
         let op = if (opacity - 1.0).abs() > 1e-6 {
             format!(r#" opacity="{:.3}""#, opacity)
         } else {
@@ -642,14 +679,16 @@ impl Renderer for SvgRenderer {
                 self.buf,
                 r#"<defs><pattern id="img{id}" patternUnits="userSpaceOnUse" x="{x:.2}" y="{y:.2}" width="{iw:.2}" height="{ih:.2}"><image x="0" y="0" width="{iw:.2}" height="{ih:.2}" href="{data_uri}" preserveAspectRatio="none"{rendering}/></pattern></defs>"#
             );
-            let _ = writeln!(
-                self.buf,
-                r#"<rect x="{x:.2}" y="{y:.2}" width="{tw:.2}" height="{th:.2}" fill="url(#img{id})"{op}/>"#
+            let mut el = format!(
+                r#"<rect x="{x:.2}" y="{y:.2}" width="{tw:.2}" height="{th:.2}" fill="url(#img{id})"{op}"#
             );
+            el.push_str(&self.tf_attr(ctx));
+            el.push_str("/>\n");
+            self.buf.push_str(&el);
             return;
         }
-        let el = format!(
-            r#"<image x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}" href="{}" preserveAspectRatio="{}"{op}{rendering}/>"#,
+        let mut el = format!(
+            r#"<image x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}" href="{}" preserveAspectRatio="{}"{op}{rendering}"#,
             frame.min_x(),
             frame.min_y(),
             w,
@@ -657,227 +696,218 @@ impl Renderer for SvgRenderer {
             data_uri,
             image.preserve_aspect_ratio(),
         );
+        el.push_str(&self.tf_attr(ctx));
+        el.push_str("/>\n");
         self.buf.push_str(&el);
-        self.buf.push('\n');
     }
 
-    fn push_transform(&mut self, t: Transform) {
-        let m = format!(
-            r#"<g transform="matrix({:.6} {:.6} {:.6} {:.6} {:.6} {:.6})">"#,
-            t.a, t.b, t.c, t.d, t.e, t.f
-        );
-        self.buf.push_str(&m);
-    }
-
-    fn pop_transform(&mut self) {
-        self.buf.push_str("</g>");
-    }
-
-    fn push_opacity(&mut self, opacity: f64) {
-        let m = format!(r#"<g opacity="{:.3}">"#, opacity);
-        self.buf.push_str(&m);
-    }
-
-    fn pop_opacity(&mut self) {
-        self.buf.push_str("</g>");
-    }
-
-    fn push_blend(&mut self, mode: BlendMode) {
-        match mode.css_keyword() {
-            Some(kw) => {
-                let m = format!(r#"<g style="mix-blend-mode:{kw}">"#);
-                self.buf.push_str(&m);
-            }
-            // Porter-Duff ops have no `mix-blend-mode` equivalent: emit a plain group so push/pop
-            // stay balanced (the op is raster-only; SVG degrades to `Normal`).
-            None => self.buf.push_str("<g>"),
-        }
-    }
-
-    fn pop_blend(&mut self) {
-        self.buf.push_str("</g>");
-    }
-
-    fn push_mask(&mut self, mask: &crate::scene::Mask) {
-        let id = self.mask_id;
-        self.mask_id += 1;
-        let d = mask.shape.to_bezpath().to_svg();
-        // `mask_fill_attr` may push gradient `<defs>` into `buf`; `d` is already materialised, so
-        // the mask `<defs>` below is emitted after them (SVG allows multiple `<defs>`).
-        let fill_attr = self.mask_fill_attr(&mask.fill);
-        // `mask-type="alpha"` 是关键：SVG `<mask>` 默认按 **luminance** 取值，而 IR 合同
-        // （`scene::Mask`）与 vello 端（`Mask::new_alpha`）都是 **alpha** 遮罩——不声明的话，
-        // 不透明黑遮罩在 SVG 端亮度为 0（全隐藏）、vello 端 alpha=255（全显示）。
-        let defs = format!(
-            r#"<defs><mask id="mask{id}" mask-type="alpha" maskContentUnits="userSpaceOnUse"><path d="{d}"{fill_attr}/></mask></defs>"#
-        );
-        self.buf.push_str(&defs);
-        let m = format!(r#"<g mask="url(#mask{id})">"#);
-        self.buf.push_str(&m);
-    }
-
-    fn pop_mask(&mut self) {
-        self.buf.push_str("</g>");
-    }
-
-    fn push_filter(&mut self, filter: &crate::scene::Filter) {
-        let id = self.filter_id;
-        self.filter_id += 1;
-        let prim = match filter {
-            crate::scene::Filter::Blur { std_dev } => {
-                format!(r#"<feGaussianBlur stdDeviation="{std_dev:.2}"/>"#)
-            }
-            crate::scene::Filter::DropShadow {
-                dx,
-                dy,
-                std_dev,
-                color,
-            } => {
-                let opacity = if color.a == 255 {
-                    String::new()
-                } else {
-                    format!(r#" flood-opacity="{:.3}""#, color.a as f64 / 255.0)
-                };
-                format!(
-                    r##"<feDropShadow dx="{dx:.2}" dy="{dy:.2}" stdDeviation="{std_dev:.2}" flood-color="#{:02x}{:02x}{:02x}"{opacity}/>"##,
-                    color.r, color.g, color.b
-                )
-            }
-        };
-        // Generous filter region: the default -10%/120% of the bbox would clip the blur / shadow.
-        let defs = format!(
-            r#"<defs><filter id="filter{id}" x="-50%" y="-50%" width="200%" height="200%" filterUnits="objectBoundingBox">{prim}</filter></defs>"#
-        );
-        self.buf.push_str(&defs);
-        let m = format!(r#"<g filter="url(#filter{id})">"#);
-        self.buf.push_str(&m);
-    }
-
-    fn pop_filter(&mut self) {
-        self.buf.push_str("</g>");
-    }
-
-    fn push_name(&mut self, name: Option<&str>) {
-        match name {
-            Some(id) => self
-                .buf
-                .push_str(&format!(r#"<g id="{}">"#, escape_attr(id))),
-            None => self.buf.push_str("<g>"),
-        }
-    }
-
-    fn pop_name(&mut self) {
-        self.buf.push_str("</g>");
-    }
-
-    fn push_clip(&mut self, clip: &crate::scene::Clip) {
-        let id = self.clip_id;
-        self.clip_id += 1;
-        // Map a Clip to a native SVG element inside <clipPath>.
-        let inner = match clip {
-            crate::scene::Clip::Rect(rect) => format!(
-                r#"<rect x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}"/>"#,
-                rect.min_x(),
-                rect.min_y(),
-                rect.width(),
-                rect.height()
-            ),
-            crate::scene::Clip::RoundedRect { rect, radius } => format!(
-                r#"<rect x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}" rx="{:.2}"/>"#,
-                rect.min_x(),
-                rect.min_y(),
-                rect.width(),
-                rect.height(),
-                radius
-            ),
-            crate::scene::Clip::Circle { center, radius } => format!(
-                r#"<circle cx="{:.2}" cy="{:.2}" r="{:.2}"/>"#,
-                center.x, center.y, radius
-            ),
-            crate::scene::Clip::Ellipse {
-                center,
-                radii,
-                rotation,
-            } => {
-                let rot = if *rotation != 0.0 {
+    fn push_composite(&mut self, composite: &Composite<'_>, ctx: &DrawCtx) {
+        // 外层 → 内层的嵌套顺序与旧实现一致：clip → filter → opacity → blend → mask → name。
+        // 所有属性都来自同一个 `Composite`，`pop_composite` 用同一份描述逆序收尾，所以不可能
+        // 漏关或多关。
+        if let Some(clip) = composite.clip {
+            let id = self.clip_id;
+            self.clip_id += 1;
+            // Map a Clip to a native SVG element inside <clipPath>. The shape lives in the node's
+            // local user space, so it carries the accumulated transform itself.
+            let tf = self.tf_attr(ctx);
+            let inner = match clip {
+                crate::scene::Clip::Rect(rect) => format!(
+                    r#"<rect x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}"{}/>"#,
+                    rect.min_x(),
+                    rect.min_y(),
+                    rect.width(),
+                    rect.height(),
+                    tf
+                ),
+                crate::scene::Clip::RoundedRect { rect, radius } => format!(
+                    r#"<rect x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}" rx="{:.2}"{}/>"#,
+                    rect.min_x(),
+                    rect.min_y(),
+                    rect.width(),
+                    rect.height(),
+                    radius,
+                    tf
+                ),
+                crate::scene::Clip::Circle { center, radius } => format!(
+                    r#"<circle cx="{:.2}" cy="{:.2}" r="{:.2}"{}/>"#,
+                    center.x, center.y, radius, tf
+                ),
+                crate::scene::Clip::Ellipse {
+                    center,
+                    radii,
+                    rotation,
+                } => {
+                    let tf = if *rotation != 0.0 {
+                        self.tf_attr_rotated(ctx, rotation.to_degrees(), center.x, center.y)
+                    } else {
+                        tf
+                    };
                     format!(
-                        r#" transform="rotate({:.2} {:.2} {:.2})""#,
-                        rotation.to_degrees(),
-                        center.x,
-                        center.y
+                        r#"<ellipse cx="{:.2}" cy="{:.2}" rx="{:.2}" ry="{:.2}"{}/>"#,
+                        center.x, center.y, radii.x, radii.y, tf
                     )
-                } else {
-                    String::new()
-                };
-                format!(
-                    r#"<ellipse cx="{:.2}" cy="{:.2}" rx="{:.2}" ry="{:.2}"{} />"#,
-                    center.x, center.y, radii.x, radii.y, rot
-                )
+                }
+                crate::scene::Clip::Path(path) => {
+                    format!(r#"<path d="{}"{} />"#, path.to_svg(), tf)
+                }
+            };
+            let defs = format!(
+                r#"<defs><clipPath id="clip{}">{}</clipPath></defs>"#,
+                id, inner
+            );
+            self.buf.push_str(&defs);
+            let _ = write!(self.buf, r#"<g clip-path="url(#clip{})">"#, id);
+        }
+        if let Some(filter) = composite.filter {
+            let id = self.filter_id;
+            self.filter_id += 1;
+            let prim = match filter {
+                crate::scene::Filter::Blur { std_dev } => {
+                    format!(r#"<feGaussianBlur stdDeviation="{std_dev:.2}"/>"#)
+                }
+                crate::scene::Filter::DropShadow {
+                    dx,
+                    dy,
+                    std_dev,
+                    color,
+                } => {
+                    let op = if color.a == 255 {
+                        String::new()
+                    } else {
+                        format!(r#" flood-opacity="{:.3}""#, color.a as f64 / 255.0)
+                    };
+                    format!(
+                        r##"<feDropShadow dx="{dx:.2}" dy="{dy:.2}" stdDeviation="{std_dev:.2}" flood-color="#{:02x}{:02x}{:02x}"{op}/>"##,
+                        color.r, color.g, color.b
+                    )
+                }
+            };
+            // Generous filter region: the default -10%/120% of the bbox would clip blur / shadow.
+            let defs = format!(
+                r#"<defs><filter id="filter{id}" x="-50%" y="-50%" width="200%" height="200%" filterUnits="objectBoundingBox">{prim}</filter></defs>"#
+            );
+            self.buf.push_str(&defs);
+            let _ = write!(self.buf, r#"<g filter="url(#filter{id})">"#);
+        }
+        if composite.opacity != 1.0 {
+            let _ = write!(self.buf, r#"<g opacity="{:.3}">"#, composite.opacity);
+        }
+        // Porter-Duff ops have no `mix-blend-mode` equivalent: emit a plain group so the pair
+        // stays balanced (the op is raster-only; SVG degrades to `Normal`).
+        if !composite.blend_mode.is_normal() {
+            match composite.blend_mode.css_keyword() {
+                Some(kw) => {
+                    let _ = write!(self.buf, r#"<g style="mix-blend-mode:{kw}">"#);
+                }
+                None => self.buf.push_str("<g>"),
             }
-            crate::scene::Clip::Path(path) => {
-                format!(r#"<path d="{}"/>"#, path.to_svg())
-            }
-        };
-        let defs = format!(
-            r#"<defs><clipPath id="clip{}">{}</clipPath></defs>"#,
-            id, inner
-        );
-        self.buf.push_str(&defs);
-        let m = format!(r#"<g clip-path="url(#clip{})">"#, id);
-        self.buf.push_str(&m);
+        }
+        if let Some(mask) = composite.mask {
+            let id = self.mask_id;
+            self.mask_id += 1;
+            let d = mask.shape.to_bezpath().to_svg();
+            // `mask_fill_attr` may push gradient `<defs>` into `buf`; `d` is already materialised,
+            // so the mask `<defs>` below is emitted after them (SVG allows multiple `<defs>`).
+            let fill_attr = self.mask_fill_attr(&mask.fill);
+            // `mask-type="alpha"` 是关键：SVG `<mask>` 默认按 **luminance** 取值，而 IR 合同
+            // （`scene::Mask`）与 vello 端（`Mask::new_alpha`）都是 **alpha** 遮罩——不声明的话
+            // 不透明黑遮罩在 SVG 端亮度为 0（全隐藏）、vello 端 alpha=255（全显示）。
+            let tf = self.tf_attr(ctx);
+            let defs = format!(
+                r#"<defs><mask id="mask{id}" mask-type="alpha" maskContentUnits="userSpaceOnUse"><path d="{d}"{fill_attr}{tf}/></mask></defs>"#
+            );
+            self.buf.push_str(&defs);
+            let _ = write!(self.buf, r#"<g mask="url(#mask{id})">"#);
+        }
+        if let Some(name) = composite.name {
+            let _ = write!(self.buf, r#"<g id="{}">"#, escape_attr(name));
+        }
     }
 
-    fn pop_clip(&mut self) {
-        self.buf.push_str("</g>");
-    }
-
-    fn push_color_matrix(&mut self, matrix: ColorMatrix) {
-        // Compose with the enclosing scope so a child's matrix is applied to the raw colours and
-        // its ancestors' afterwards.
-        let composed = match self.color_matrices.last() {
-            Some(outer) => matrix.then(*outer),
-            None => matrix,
-        };
-        self.color_matrices.push(composed);
-    }
-
-    fn pop_color_matrix(&mut self) {
-        self.color_matrices.pop();
-    }
-
-    fn push_antialias(&mut self, enabled: bool) {
-        self.antialias_stack.push(enabled);
-    }
-
-    fn pop_antialias(&mut self) {
-        self.antialias_stack.pop();
+    fn pop_composite(&mut self, composite: &Composite<'_>, _ctx: &DrawCtx) {
+        // 逆序收尾，字段与 `push_composite` 一一对应。
+        if composite.name.is_some() {
+            self.buf.push_str("</g>");
+        }
+        if composite.mask.is_some() {
+            self.buf.push_str("</g>");
+        }
+        if !composite.blend_mode.is_normal() {
+            self.buf.push_str("</g>");
+        }
+        if composite.opacity != 1.0 {
+            self.buf.push_str("</g>");
+        }
+        if composite.filter.is_some() {
+            self.buf.push_str("</g>");
+        }
+        if composite.clip.is_some() {
+            self.buf.push_str("</g>");
+        }
     }
 }
 
 impl SvgRenderer {
-    /// The colour matrix currently baked into paint colours (identity outside any such scope).
-    fn current_color_matrix(&self) -> ColorMatrix {
-        self.color_matrices
-            .last()
-            .copied()
-            .unwrap_or(ColorMatrix::IDENTITY)
+    /// 打开逐图元混合组（见 [`crate::scene::FillStrokeStyle::blend`]），返回是否需要收尾。
+    ///
+    /// SVG 里 `mix-blend-mode` 是元素的属性，而没有 `FillStrokeStyle` 对应的"形状属性"，
+    /// 因此把该图元包进一个 `<g>`：一个 `<g>` + 一个元素 = 对单个元素应用 CSS 混合，
+    /// 与栅格端的逐笔混合等价。Porter-Duff 算子无 CSS 等价物，退化为 `Normal`（不包裹）。
+    fn begin_blend(&mut self, style: &FillStrokeStyle) -> bool {
+        match style.effective_blend().and_then(BlendMode::css_keyword) {
+            Some(kw) => {
+                let _ = write!(self.buf, r#"<g style="mix-blend-mode:{kw}">"#);
+                true
+            }
+            None => false,
+        }
     }
 
-    /// A colour attribute fragment with the active colour matrix baked into `c`.
-    fn color_attr(&self, prefix: &str, c: Color) -> String {
-        color_attr_str(prefix, self.current_color_matrix().apply(c))
+    /// 关闭 [`SvgRenderer::begin_blend`] 打开的组。
+    fn end_blend(&mut self, opened: bool) {
+        if opened {
+            self.buf.push_str("</g>");
+        }
     }
 
-    /// Whether shapes are currently anti-aliased (the default outside any such scope).
-    fn current_antialias(&self) -> bool {
-        self.antialias_stack.last().copied().unwrap_or(true)
+    /// ` transform="matrix(…)"` —— 累积变换按元素写出；identity 时**不输出**，让零变换场景
+    /// 的字节与旧输出保持一致。
+    fn tf_attr(&self, ctx: &DrawCtx) -> String {
+        let t = &ctx.transform;
+        if *t == Transform::IDENTITY {
+            String::new()
+        } else {
+            format!(
+                r#" transform="matrix({:.6} {:.6} {:.6} {:.6} {:.6} {:.6})""#,
+                t.a, t.b, t.c, t.d, t.e, t.f
+            )
+        }
+    }
+
+    /// 同上，但在局部坐标里先应用一次绕 `(cx, cy)` 的旋转（椭圆 / 文本等自带旋转的图元）。
+    fn tf_attr_rotated(&self, ctx: &DrawCtx, deg: f64, cx: f64, cy: f64) -> String {
+        let t = &ctx.transform;
+        if *t == Transform::IDENTITY {
+            format!(r#" transform="rotate({deg:.2} {cx:.2} {cy:.2})""#)
+        } else {
+            format!(
+                r#" transform="rotate({deg:.2} {cx:.2} {cy:.2}) matrix({:.6} {:.6} {:.6} {:.6} {:.6} {:.6})""#,
+                t.a, t.b, t.c, t.d, t.e, t.f
+            )
+        }
     }
 
     /// Append the shape-rendering hint when the active scope turns anti-aliasing off.
-    fn append_antialias_hint(&self, el: &mut String) {
-        if !self.current_antialias() {
-            let _ = write!(el, r#" shape-rendering="crispEdges""#);
+    fn append_antialias_hint(&self, el: &mut String, ctx: &DrawCtx) {
+        if !ctx.antialias {
+            el.push_str(r#" shape-rendering="crispEdges""#);
         }
+    }
+
+    /// A colour attribute fragment with the accumulated colour matrix baked into `c`.
+    fn color_attr(&self, prefix: &str, c: Color, ctx: &DrawCtx) -> String {
+        color_attr_str(prefix, ctx.paint_color(c))
     }
 
     /// A ` fill="…"` attribute for mask content (same emission as a normal fill).
@@ -885,43 +915,49 @@ impl SvgRenderer {
     /// Two deviations, both deliberate: a sketch fill uses its flat pen colour (a mask only reads
     /// the paint's *alpha*, and a `<pattern>` would make the mask depend on the tile phase), and a
     /// sweep gradient degrades to the colour at the middle of its ramp (wedge geometry is a poor
-    /// fit for a `<mask>`).
+    /// fit for a `<mask>`). A mask's paint is *scope machinery*: never colour-filtered.
     fn mask_fill_attr(&mut self, fill: &Fill) -> String {
         match fill {
-            // A mask's paint is *scope machinery*, not subtree content: it is never colour-filtered.
             Fill::Sketch(sf) => color_attr_str("fill", sf.color),
             Fill::SweepGradient(g) => {
                 color_attr_str("fill", g.sample(0.5 * (g.start_angle + g.end_angle)))
             }
-            other => self.fill_attr(other, ColorMatrix::IDENTITY),
+            other => self.fill_attr(other, &DrawCtx::IDENTITY),
         }
     }
 
-    fn apply_fill_stroke(&mut self, el: &mut String, style: &FillStrokeStyle, bbox: Rect) {
+    fn apply_fill_stroke(
+        &mut self,
+        el: &mut String,
+        style: &FillStrokeStyle,
+        bbox: Rect,
+        ctx: &DrawCtx,
+    ) {
         match &style.fill {
             // A sweep gradient has no SVG paint: bake it into clipped wedges *before* the shape and
             // leave the shape itself unfilled (its stroke, if any, is drawn on top).
             Some(Fill::SweepGradient(g)) => {
-                self.emit_sweep_overlay(el, g, bbox);
+                self.emit_sweep_overlay(el, g, bbox, ctx);
                 let _ = write!(el, r#" fill="none""#);
             }
             Some(fill) => {
-                let matrix = self.current_color_matrix();
-                el.push_str(&self.fill_attr(fill, matrix));
+                let attr = self.fill_attr(fill, ctx);
+                el.push_str(&attr);
             }
             None => {
                 let _ = write!(el, r#" fill="none""#);
             }
         }
         if let Some(s) = &style.stroke {
-            self.append_stroke(el, s);
+            self.append_stroke(el, s, ctx);
         }
-        self.append_antialias_hint(el);
+        self.append_antialias_hint(el, ctx);
     }
 
     /// Emit a `<linearGradient>` `<defs>` into `buf` and return the matching ` fill="url(#…)"`.
-    fn linear_gradient_fill(&mut self, g: &LinearGradient, matrix: ColorMatrix) -> String {
+    fn linear_gradient_fill(&mut self, g: &LinearGradient, ctx: &DrawCtx) -> String {
         let gid = self.next_gradient_id();
+        let matrix = ctx.color_matrix;
         let stops: String = g.stops.iter().map(|s| stop_svg(s, matrix)).collect();
         let defs = format!(
             r#"<defs><linearGradient id="grad{gid}" gradientUnits="userSpaceOnUse" x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}"{}>{stops}</linearGradient></defs>"#,
@@ -941,14 +977,15 @@ impl SvgRenderer {
     /// Sweep gradients are **not** painted here — SVG (and the browsers) have no conic paint. See
     /// [`SvgRenderer::emit_sweep_overlay`], which bakes the ramp into clipped geometry and returns
     /// `fill="none"`.
-    fn fill_attr(&mut self, fill: &Fill, matrix: ColorMatrix) -> String {
+    fn fill_attr(&mut self, fill: &Fill, ctx: &DrawCtx) -> String {
+        let matrix = ctx.color_matrix;
         match fill {
             Fill::Solid(c) => color_attr_str("fill", matrix.apply(*c)),
             Fill::Sketch(sf) => {
-                let pid = self.sketch_pattern(sf, matrix);
+                let pid = self.sketch_pattern(sf, ctx);
                 format!(r#" fill="url(#sk{pid})""#)
             }
-            Fill::LinearGradient(g) => self.linear_gradient_fill(g, matrix),
+            Fill::LinearGradient(g) => self.linear_gradient_fill(g, ctx),
             Fill::RadialGradient(g) => {
                 let gid = self.next_gradient_id();
                 let stops: String = g.stops.iter().map(|s| stop_svg(s, matrix)).collect();
@@ -969,7 +1006,7 @@ impl SvgRenderer {
                 // pattern repeats it across the shape.
                 let id = self.image_id;
                 self.image_id += 1;
-                let data_uri = image_data_uri(&f.image);
+                let data_uri = self.image_data_uri(&f.image);
                 let (x, y) = (f.tile.min_x(), f.tile.min_y());
                 let (w, h) = (f.tile.width(), f.tile.height());
                 let defs = format!(
@@ -984,16 +1021,30 @@ impl SvgRenderer {
     /// Approximate a sweep (conic) gradient with clipped pie wedges.
     ///
     /// SVG has no conic paint, so the ramp is **baked into geometry**: the shape's own markup
-    /// (everything already written into `el`, minus the final `/>`) becomes a `<clipPath>`, and
-    /// `SWEEP_WEDGES` solid wedges — one per sector, sampled at the sector's mid angle with the
-    /// spread applied — are painted inside it. `bbox` is the shape's bounds and only has to give a
-    /// radius that reaches the farthest corner; the clip trims everything outside the shape.
-    fn emit_sweep_overlay(&mut self, shape: &str, g: &SweepGradient, bbox: Rect) {
+    /// (`shape`) becomes a `<clipPath>`, and `SWEEP_WEDGES` solid wedges — one per sector,
+    /// sampled at the sector's mid angle with the spread applied — are painted inside it.
+    /// `bbox` is the shape's bounds and only has to give a radius that reaches the farthest
+    /// corner; the clip trims everything outside the shape.
+    ///
+    /// `shape` is **transform-free** when the caller had not appended one yet: the clip is defined
+    /// in the element's local user space, and the wedge group carries the accumulated transform,
+    /// so geometry and clip stay in the same space.
+    fn emit_sweep_overlay(&mut self, shape: &str, g: &SweepGradient, bbox: Rect, ctx: &DrawCtx) {
         let cid = self.next_gradient_id();
         let _ = write!(
             self.buf,
-            r#"<defs><clipPath id="swc{cid}">{shape}/></clipPath></defs><g clip-path="url(#swc{cid})">"#
+            r#"<defs><clipPath id="swc{cid}">{shape}/></clipPath></defs>"#
         );
+        let _ = write!(self.buf, r#"<g clip-path="url(#swc{cid})""#);
+        let t = &ctx.transform;
+        if *t != Transform::IDENTITY {
+            let _ = write!(
+                self.buf,
+                r#" transform="matrix({:.6} {:.6} {:.6} {:.6} {:.6} {:.6})""#,
+                t.a, t.b, t.c, t.d, t.e, t.f
+            );
+        }
+        self.buf.push('>');
         let (cx, cy) = (g.center.x, g.center.y);
         // Farthest bbox corner from the centre; never below 1pt so a degenerate box still paints.
         let x0 = bbox.min_x().min(bbox.max_x());
@@ -1008,7 +1059,7 @@ impl SvgRenderer {
         // `start_angle..end_angle` look like), so `Pad` clamps and `Repeat` / `Reflect` tile.
         let step = std::f64::consts::TAU / SWEEP_WEDGES as f64;
         let large = u8::from(step > std::f64::consts::PI);
-        let matrix = self.current_color_matrix();
+        let matrix = ctx.color_matrix;
         for i in 0..SWEEP_WEDGES {
             let a0 = g.start_angle + step * i as f64;
             let a1 = a0 + step;
@@ -1045,7 +1096,8 @@ impl SvgRenderer {
     /// The pool is keyed by the whole [`SketchFill`] (colour, style, angle, gap, weight) **and the
     /// active colour matrix** — the tile's ink is baked with it — so N identical shapes still cost
     /// exactly one `<pattern>`.
-    fn sketch_pattern(&mut self, sf: &SketchFill, matrix: ColorMatrix) -> usize {
+    fn sketch_pattern(&mut self, sf: &SketchFill, ctx: &DrawCtx) -> usize {
+        let matrix = ctx.color_matrix;
         if let Some(id) = self
             .patterns
             .iter()
@@ -1097,16 +1149,16 @@ impl SvgRenderer {
         id
     }
 
-    fn apply_stroke_only(&self, el: &mut String, style: &Stroke) {
+    fn apply_stroke_only(&mut self, el: &mut String, style: &Stroke, ctx: &DrawCtx) {
         // SVG shapes default to a black fill; stroke-only elements must explicitly turn off the
         // fill, otherwise the browser would fill the polyline/arc area black.
         let _ = write!(el, r#" fill="none""#);
-        self.append_stroke(el, style);
-        self.append_antialias_hint(el);
+        self.append_stroke(el, style, ctx);
+        self.append_antialias_hint(el, ctx);
     }
 
-    fn append_stroke(&self, el: &mut String, s: &Stroke) {
-        el.push_str(&self.color_attr("stroke", s.color));
+    fn append_stroke(&self, el: &mut String, s: &Stroke, ctx: &DrawCtx) {
+        el.push_str(&self.color_attr("stroke", s.color, ctx));
         let _ = write!(
             el,
             r#" stroke-width="{:.2}" stroke-miterlimit="{:.2}""#,
@@ -1154,6 +1206,7 @@ impl SvgRenderer {
         x: f64,
         base: &TextStyle,
         metrics: Option<&crate::text::TextMetrics>,
+        ctx: &DrawCtx,
     ) -> String {
         // 行距：显式 line_height > 布局首行行高 > 1.2×font-size。
         let line_h = base.line_height.unwrap_or_else(|| {
@@ -1187,7 +1240,11 @@ impl SvgRenderer {
                 out.push_str("&#8203;");
             } else {
                 for (text, span_style) in segs {
-                    let _ = write!(out, "<tspan{}>", self.rich_span_attrs(span_style, base));
+                    let _ = write!(
+                        out,
+                        "<tspan{}>",
+                        self.rich_span_attrs(span_style, base, ctx)
+                    );
                     out.push_str(&escape_text(text));
                     out.push_str("</tspan>");
                 }
@@ -1199,7 +1256,7 @@ impl SvgRenderer {
 
     /// Per-span typographic attribute overrides relative to the block style. Empty when the
     /// span matches the block (it then inherits the outer `<text>` attributes).
-    fn rich_span_attrs(&self, span: &TextStyle, base: &TextStyle) -> String {
+    fn rich_span_attrs(&self, span: &TextStyle, base: &TextStyle, ctx: &DrawCtx) -> String {
         let mut attrs = String::new();
         if span.font_family != base.font_family {
             let _ = write!(
@@ -1212,7 +1269,7 @@ impl SvgRenderer {
             let _ = write!(attrs, r#" font-size="{:.2}""#, span.font_size);
         }
         if span.color != base.color {
-            attrs.push_str(&self.color_attr("fill", span.color));
+            attrs.push_str(&self.color_attr("fill", span.color, ctx));
         }
         if span.font_weight != base.font_weight {
             let _ = write!(attrs, r#" font-weight="{:.0}""#, span.font_weight.value());
@@ -1245,6 +1302,24 @@ impl SvgRenderer {
         }
         attrs
     }
+
+    /// PNG-encode a bitmap into a `data:` URI (the browser decodes it), cached per bitmap.
+    ///
+    /// Encoding is deterministic and the cache value owns a clone of the bitmap, so the key
+    /// (pixel-buffer address + size) cannot be reused by a different bitmap while it is cached.
+    fn image_data_uri(&mut self, pixmap: &crate::Pixmap) -> String {
+        let key = (
+            pixmap.pixels().as_ptr() as usize,
+            pixmap.width(),
+            pixmap.height(),
+        );
+        if let Some((_, uri)) = self.image_uris.get(&key) {
+            return uri.clone();
+        }
+        let uri = format!("data:image/png;base64,{}", base64_encode(&pixmap.to_png()));
+        self.image_uris.insert(key, (pixmap.clone(), uri.clone()));
+        uri
+    }
 }
 
 /// SVG color attribute fragment: ` prefix="#rrggbb"`, with a translucent color also emitting
@@ -1276,11 +1351,6 @@ fn deco_keyword(underline: bool, strikethrough: bool) -> &'static str {
 
 /// Number of wedges used to approximate a sweep gradient in SVG (2π/120 = 3° per step).
 const SWEEP_WEDGES: usize = 120;
-
-/// PNG-encode a bitmap into a `data:` URI (the browser decodes it).
-fn image_data_uri(pixmap: &crate::Pixmap) -> String {
-    format!("data:image/png;base64,{}", base64_encode(&pixmap.to_png()))
-}
 
 /// A square box of half-side `r` around `center` (bounds helper for sweep overlay radii).
 fn square_bbox(center: Point, r: f64) -> Rect {
@@ -1389,6 +1459,12 @@ fn arc_path_d(
 }
 
 /// XML text escaping (for `<text>` content).
+///
+/// Besides the three mandatory character entities, characters that XML 1.0 forbids outright
+/// (C0 controls other than tab / LF / CR, plus U+FFFE / U+FFFF) are replaced with U+FFFD: a
+/// single literal control byte would make the whole document unparseable for every consumer
+/// (browsers, resvg, librsvg, Inkscape …), so dropping the character is strictly better than
+/// emitting invalid XML.
 fn escape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -1396,10 +1472,20 @@ fn escape_text(s: &str) -> String {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
-            _ => out.push(c),
+            '\t' | '\n' | '\r' => out.push(c),
+            c if is_xml_char(c) => out.push(c),
+            _ => out.push('\u{fffd}'),
         }
     }
     out
+}
+
+/// Whether `c` may appear in an XML 1.0 document (see the XML 1.0 `Char` production).
+fn is_xml_char(c: char) -> bool {
+    matches!(c,
+        '\u{20}'..='\u{d7ff}'
+        | '\u{e000}'..='\u{fffd}'
+        | '\u{10000}'..='\u{10ffff}')
 }
 
 fn escape_attr(s: &str) -> String {
@@ -1436,6 +1522,7 @@ mod tests {
     use super::*;
     use crate::geometry::Vec2;
     use crate::scene::{Element, Scene, SceneNode};
+    use crate::scene::BlendMode;
     use crate::text::{FontStyle, FontWeight, FontWidth, TextAlign, TextBaseline, TextStyle};
 
     fn render(scene: &Scene) -> String {
@@ -1635,6 +1722,7 @@ mod tests {
             Point::new(50.0, 50.0),
             20.0,
             FillStrokeStyle {
+                blend: None,
                 fill: Some(radial.into()),
                 stroke: Some(Stroke::dashed(Color::BLACK, 1.0, vec![3.0, 2.0])),
             },
@@ -2027,11 +2115,22 @@ mod tests {
             ))
             .with_transform(Transform::translate(5.0, 7.0)),
         );
-        // Layer transform
-        scene.push_layer(Layer::new("l").with_transform(Transform::translate(1.0, 2.0)));
+        // Layer transform: folded into the DrawCtx and composed with the node transform, then
+        // written on the element itself (no nested `<g transform>` any more).
+        let mut layer = Layer::new("l").with_transform(Transform::translate(1.0, 2.0));
+        layer.push(
+            SceneNode::new(Element::rect(
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                FillStrokeStyle::fill(Color::BLACK),
+            ))
+            .with_transform(Transform::translate(5.0, 7.0)),
+        );
+        scene.push_layer(layer);
         let out = render(&scene);
+        // 默认层节点：translate(5, 7)
         assert!(out.contains(r#"matrix(1.000000 0.000000 0.000000 1.000000 5.000000 7.000000)"#));
-        assert!(out.contains(r#"matrix(1.000000 0.000000 0.000000 1.000000 1.000000 2.000000)"#));
+        // 图层内节点：translate(1, 2) ∘ translate(5, 7) = translate(6, 9)
+        assert!(out.contains(r#"matrix(1.000000 0.000000 0.000000 1.000000 6.000000 9.000000)"#));
     }
 
     #[test]
@@ -2198,10 +2297,159 @@ mod tests {
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
     }
 
+    /// 缺陷回归：XML 1.0 非法控制字符必须被替换，否则整份文档都解析不了。
+    #[test]
+    fn invalid_xml_control_chars_are_replaced() {
+        assert_eq!(escape_text("a\u{0}b\u{1}c"), "a\u{fffd}b\u{fffd}c");
+        // 合法的空白（tab / LF / CR）必须原样保留。
+        assert_eq!(escape_text("a\tb\nc\rd"), "a\tb\nc\rd");
+        // 实体与普通非 ASCII 不受影响。
+        assert_eq!(escape_text("<&>é"), "&lt;&amp;&gt;é");
+
+        // 端到端：含控制字符的文本仍输出可解析的 SVG（控制字符不会原样出现）。
+        let mut scene = Scene::new(60.0, 30.0);
+        scene.push(Element::text(
+            "A\u{7}B",
+            Point::new(2.0, 20.0),
+            TextStyle::new(Color::BLACK, 12.0, "sans-serif"),
+        ));
+        let out = render(&scene);
+        assert!(!out.contains('\u{7}'), "SVG 输出仍含非法控制字符");
+        assert!(out.contains("A\u{fffd}B"), "{out}");
+    }
+
     /// Build a solid single-color RGBA8 pixmap image.
     fn test_image(w: u32, h: u32, fill: u8) -> crate::SceneImage {
         let pixels = vec![fill; (w * h * 4) as usize];
         crate::SceneImage::from_rgba8(w, h, pixels).unwrap()
+    }
+
+    /// 逐图元混合（`FillStrokeStyle::blend`）：只包裹该图元一个组，且 `<g>` 配平；
+    /// Porter-Duff 算子无 CSS 等价物，退化为不包裹（与层级混合的处理一致）。
+    #[test]
+    fn per_shape_blend_wraps_one_element() {
+        let mut scene = Scene::new(40.0, 40.0);
+        // mix 模式：包一层
+        scene.push(Element::rect(
+            Rect::new(0.0, 0.0, 20.0, 20.0),
+            FillStrokeStyle::fill(Color::rgb(255, 0, 0)).with_blend(BlendMode::Multiply),
+        ));
+        // Porter-Duff：不包裹
+        scene.push(Element::rect(
+            Rect::new(20.0, 0.0, 40.0, 20.0),
+            FillStrokeStyle::fill(Color::rgb(0, 0, 255)).with_blend(BlendMode::Xor),
+        ));
+        let out = render(&scene);
+        assert_eq!(
+            out.matches(r#"<g style="mix-blend-mode:multiply">"#).count(),
+            1,
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("<g").count(),
+            out.matches("</g>").count(),
+            "混合组必须成对闭合: {out}"
+        );
+        // 默认（None）与 Normal 都不包裹：上面的 Xor 之外再无 mix-blend-mode
+        assert_eq!(out.matches("mix-blend-mode:").count(), 1, "{out}");
+    }
+
+    /// 无状态契约：节点变换写在图元自己的 `transform` 上，不再包一层 `<g transform>`。
+    #[test]
+    fn node_transform_is_emitted_on_the_element() {
+        use crate::geometry::Transform;
+        let mut scene = Scene::new(40.0, 40.0);
+        scene.push_node(
+            SceneNode::new(Element::rect(
+                Rect::new(0.0, 0.0, 10.0, 10.0),
+                FillStrokeStyle::fill(Color::BLACK),
+            ))
+            .with_transform(Transform::translate(3.0, 4.0)),
+        );
+        let out = render(&scene);
+        let shape = out
+            .lines()
+            .find(|l| l.starts_with("<rect") && l.contains(r#"width="10.00""#))
+            .expect("应输出该矩形");
+        assert!(shape.contains(r#"transform="matrix("#), "{out}");
+        assert!(shape.trim_end().ends_with("/>"), "变换应是属性而非包裹组: {out}");
+        assert!(
+            !out.contains("<g transform="),
+            "不应再有 <g transform> 包裹: {out}"
+        );
+    }
+
+    /// 合成作用域必须成对闭合（push/pop 由遍历的一处代码保证，这里锁住输出）。
+    #[test]
+    fn composite_scopes_are_balanced() {
+        use crate::scene::{Clip, Filter, Mask};
+        let mut scene = Scene::new(40.0, 40.0);
+        scene.push_node(
+            SceneNode::new(Element::rect(
+                Rect::new(2.0, 2.0, 20.0, 20.0),
+                FillStrokeStyle::fill(Color::BLACK),
+            ))
+            .with_clip(Clip::rect(Rect::new(0.0, 0.0, 20.0, 20.0)))
+            .with_opacity(0.5)
+            .with_blend_mode(BlendMode::Multiply)
+            .with_filter(Filter::blur(1.5))
+            .with_mask(Mask::new(Clip::circle(Point::new(10.0, 10.0), 8.0)))
+            .with_name("badge"),
+        );
+        let out = render(&scene);
+        let opens = out.matches("<g").count();
+        let closes = out.matches("</g>").count();
+        assert_eq!(opens, closes, "<g> 未配平 ({opens} vs {closes}): {out}");
+        assert!(opens >= 5, "六个作用域属性应各开一个组: {out}");
+    }
+
+    /// 文本：节点变换 + 自身旋转合并到**一个** transform 属性里（先旋转，再累积变换）。
+    #[test]
+    fn text_transform_merges_rotation_with_node_transform() {
+        use crate::geometry::Transform;
+        let mut style = TextStyle::new(Color::BLACK, 12.0, "sans-serif");
+        style.rotation = std::f64::consts::FRAC_PI_2;
+        let mut scene = Scene::new(60.0, 60.0);
+        scene.push_node(
+            SceneNode::new(Element::text("hi", Point::new(10.0, 20.0), style))
+                .with_transform(Transform::translate(5.0, 6.0)),
+        );
+        let out = render(&scene);
+        assert_eq!(
+            out.matches("transform=").count(),
+            1,
+            "只应有文本自己的一个 transform 属性: {out}"
+        );
+        let tf = out
+            .split("transform=\"")
+            .nth(1)
+            .expect("文本应带 transform");
+        assert!(tf.contains("matrix("), "应叠加累积变换: {out}");
+        assert!(tf.contains("rotate("), "应保留自身旋转: {out}");
+    }
+
+    /// 同一张位图被多个元素复用时只编码一次（PNG + base64 都很贵）。
+    #[test]
+    fn image_data_uri_is_encoded_once_per_bitmap() {
+        let img = test_image(4, 4, 0x80);
+        let mut scene = Scene::new(60.0, 60.0);
+        for frame in [
+            Rect::new(0.0, 0.0, 10.0, 10.0),
+            Rect::new(20.0, 0.0, 30.0, 10.0),
+            Rect::new(0.0, 20.0, 10.0, 30.0),
+        ] {
+            scene.push(Element::image(img.clone(), frame));
+        }
+
+        let mut svg = SvgRenderer::new(60.0, 60.0);
+        scene.render(&mut svg);
+        assert_eq!(svg.image_uris.len(), 1, "同一张位图只应编码一次");
+        let out = svg.into_string();
+        assert_eq!(
+            out.matches("data:image/png;base64,").count(),
+            3,
+            "每个元素仍各自引用 data URI"
+        );
     }
 
     #[test]
@@ -2524,6 +2772,7 @@ mod tests {
         scene.push(Element::rect(
             Rect::new(0.0, 0.0, 100.0, 100.0),
             FillStrokeStyle {
+                blend: None,
                 fill: Some(grad.into()),
                 stroke: None,
             },
@@ -2615,6 +2864,7 @@ mod tests {
         scene.push(Element::rect(
             Rect::new(0.0, 0.0, 40.0, 40.0),
             FillStrokeStyle {
+                blend: None,
                 fill: Some(Color::rgba(0xff, 0x00, 0x00, 128).into()),
                 stroke: Some(Stroke::new(Color::rgba(0x00, 0x00, 0xff, 128), 2.0)),
             },
@@ -2641,6 +2891,7 @@ mod tests {
         scene.push(Element::rect(
             Rect::new(10.0, 10.0, 100.0, 80.0),
             FillStrokeStyle {
+                blend: None,
                 fill: Some(Fill::Sketch(SketchFill::new(color).with_style(style))),
                 stroke: None,
             },
@@ -2676,6 +2927,7 @@ mod tests {
             scene.push(Element::rect(
                 Rect::new(x, y, x + 16.0, y + 16.0),
                 FillStrokeStyle {
+                    blend: None,
                     fill: Some(Fill::Sketch(SketchFill::new(Color::rgb(0xcc, 0x33, 0x33)))),
                     stroke: None,
                 },
@@ -2702,6 +2954,7 @@ mod tests {
             scene.push(Element::rect(
                 Rect::new(i as f64 * 70.0, 10.0, i as f64 * 70.0 + 60.0, 80.0),
                 FillStrokeStyle {
+                    blend: None,
                     fill: Some(Fill::Sketch(
                         SketchFill::new(Color::rgb(0x11, 0x22, 0x33)).with_style(style),
                     )),
@@ -2730,6 +2983,7 @@ mod tests {
             scene.push(Element::rect(
                 Rect::new(i as f64 * 90.0, 10.0, i as f64 * 90.0 + 80.0, 80.0),
                 FillStrokeStyle {
+                    blend: None,
                     fill: Some(Fill::Sketch(SketchFill::new(c))),
                     stroke: None,
                 },

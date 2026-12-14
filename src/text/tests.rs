@@ -361,16 +361,14 @@ mod rich_text {
         let top_left_y = cy + y_off;
         // Centered: top-left x = cx - half width (horizontal uses the line box width).
         assert!((top_left_x - (cx - layout.width / 2.0)).abs() < 1e-6);
-        // Vertically centered on the *cap* box (baseline - cap_height → baseline), mirroring
-        // CSS `text-box-edge: cap alphabetic`: top-left y = cy - (cap_min_y + cap_height/2).
-        // This is what `compute_text_offset` returns for `Middle`, so the text is centered by
-        // a font-level box rather than its em box (which would push glyphs up by
-        // descent/leading). Recompute the expected value from the layout to avoid hard-coding
-        // the cap metrics.
-        let cb = layout.cap_bounds();
-        let cap_vh = (cb.max_y() - cb.min_y()).max(0.0);
-        let expected_y = cy - (cb.min_y() + cap_vh / 2.0);
+        // Vertically: `compute_text_offset` must agree with what the backends actually do —
+        // both renderers (and `fit::scene_bounds`) place the block with
+        // `TextBaseline::anchor_offset` against the real metrics. There is exactly one
+        // definition, so a downstream caller placing a highlight box gets the glyph position.
+        let expected_y = cy - TextBaseline::Middle.anchor_offset(&layout_metrics(&layout));
         assert!((top_left_y - expected_y).abs() < 1e-6);
+        // Sanity: `Middle` sits between `Top` and `Bottom`, i.e. the offset is a real one.
+        assert!(y_off < 0.0 && y_off > -layout.height);
 
         // Rich-text measurement matches the single-span layout width, and Arc<TextLayout>
         // can serve as Element::Text.layout.

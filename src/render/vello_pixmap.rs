@@ -11,11 +11,14 @@
 //! - Filling uniformly goes through [`paint_path`](VelloPixmapRenderer::paint_path), supporting
 //!   `Solid` / linear / radial / **sweep (conic)** gradient (native `peniko` `Sweep`, exact);
 //!   strokes support dashes (`dash_pattern`) and `miter_limit`.
-//! - Transforms are maintained with an independent stack (`push_transform` composes with the
-//!   parent transform, `pop_transform` restores it), supporting nested Groups.
+//! - **Stateless adapter**: the transform / colour matrix / aliasing of a call arrive in
+//!   [`crate::render::DrawCtx`] and are re-stated on the (still stateful) `vello_cpu` context
+//!   before each draw — from that single source of truth, never from a mirrored stack.
 //! - Node / layer opacity is applied as an **isolated compositing layer** (`RenderContext::
 //!   push_layer`), i.e. the alpha scales the *composited result* of the scope — matching the SVG
 //!   backend's `<g opacity>` even when sub-shapes overlap.
+
+use std::collections::HashMap;
 
 use kurbo::{BezPath, Circle, Point as VPoint, Rect as VRect, Shape, Stroke as KurboStroke};
 use vello_cpu::peniko::color::AlphaColor;
@@ -23,12 +26,29 @@ use vello_cpu::{PixelMetadata, Pixmap as VelloPixmap, RenderContext, Resources};
 
 use crate::geometry::{Color, Point, Rect, Transform};
 use crate::pixmap::Pixmap;
-use crate::render::Renderer;
+use crate::render::{DrawCtx, Renderer};
+use crate::render::raster::{pixmap_to_premul, pixmap_to_rgba8, premul, resize_rgba8};
 use crate::scene::{
     BlendMode, ColorMatrix, Fill, FillStrokeStyle, GradientSpread, GradientStop, LinearGradient,
     Scene, SketchFill, Stroke,
 };
 use crate::text::TextStyle;
+
+/// 栅格化质量档位（对应 `vello_cpu` 的 `RenderMode`）。
+///
+/// 与绘制语义无关，只影响光栅化精度/速度；导出成图（打印、静态图表）可选 `Quality`，
+/// 交互式重绘建议保持默认的 `Speed`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderQuality {
+    /// u8 / u16 管线：默认，速度优先。
+    #[default]
+    Speed,
+    /// f32 管线：混合与抗锯齿边缘更精确，速度更慢。
+    ///
+    /// 需要开启本 crate 的 `raster-quality` feature（内部启用 `vello_cpu/f32_pipeline`）；
+    /// 未开启时退化为 [`RenderQuality::Speed`]，不会 panic。
+    Quality,
+}
 
 /// vello_cpu rasterization renderer.
 #[derive(Debug)]
@@ -38,12 +58,18 @@ pub struct VelloPixmapRenderer {
     width: u32,
     height: u32,
     background: Option<Color>,
-    /// Transform stack: top is the currently active composed transform.
-    transform_stack: Vec<vello_cpu::kurbo::Affine>,
-    /// Colour-matrix stack: the top (composed) matrix is baked into every paint colour.
-    color_matrices: Vec<ColorMatrix>,
-    /// Anti-aliasing stack: the top value is the active setting (`true` = anti-aliased).
-    antialias_stack: Vec<bool>,
+    /// 渲染线程数（`0` = 单线程渲染）。只有开启 `multithreading` feature 才生效。
+    num_threads: u16,
+    /// 光栅化质量档位。
+    quality: RenderQuality,
+    /// clip 路径的复用缓冲（每个复合作用域写一次，避免逐次分配 `BezPath`）。
+    clip_scratch: BezPath,
+    /// (字体 blob id, 集合内 face 索引) → vello `FontData` 缓存（跨帧复用）。
+    ///
+    /// `TextRun::font_data` 是 `Blob<u8>`（内部 `Arc`）：按 blob 的稳定 `id()` 去重，
+    /// 克隆只增加引用计数，不会每帧、每个 run 复制整份字体字节。key 里带上 `font_index`，
+    /// 因为同一个 ttc / otc blob 的不同 face 必须各自建 `FontData`。
+    font_cache: HashMap<(u64, u32), vello_cpu::peniko::FontData>,
 }
 
 /// Clamp a canvas dimension (in device pixels) into vello_cpu's `1..=u16::MAX` range.
@@ -75,15 +101,83 @@ impl VelloPixmapRenderer {
         let w = width.min(u16::MAX as u32);
         let h = height.min(u16::MAX as u32);
         Self {
-            ctx: RenderContext::new(w as u16, h as u16),
+            // NOTE(vello-0.6): AA 阈值将一并进入 `RenderSettings`（在这里构造时决定），
+            // 而不再是每帧 `set_aliasing_threshold`。
+            ctx: RenderContext::new_with(
+                w as u16,
+                h as u16,
+                vello_cpu::RenderSettings {
+                    num_threads: 0,
+                    ..Default::default()
+                },
+            ),
             resources: Resources::new(),
             width: w,
             height: h,
             background: None,
-            transform_stack: Vec::new(),
-            color_matrices: Vec::new(),
-            antialias_stack: Vec::new(),
+            num_threads: 0,
+            quality: RenderQuality::default(),
+            clip_scratch: BezPath::new(),
+            font_cache: HashMap::new(),
         }
+    }
+
+    /// 启用多线程光栅化（`threads` 个工作线程；`0` = 单线程）。
+    ///
+    /// **需要开启本 crate 的 `multithreading` feature**（内部启用 `vello_cpu/multithreading`），
+    /// 否则该值会被上游忽略。适合"持续重绘"的场景（编辑器画布、动画）；一次性导出通常
+    /// 单线程更快。参考上游建议：2–4 个线程收益最大。
+    #[must_use]
+    pub fn with_threads(mut self, threads: u16) -> Self {
+        self.num_threads = threads;
+        // 线程数属于构造期设置：重建 context（字形/图集缓存保存在 `Resources` 里，不受影响）。
+        let (w, h) = (self.ctx.width(), self.ctx.height());
+        self.ctx = RenderContext::new_with(
+            w,
+            h,
+            vello_cpu::RenderSettings {
+                num_threads: threads,
+                ..Default::default()
+            },
+        );
+        self
+    }
+
+    /// 选择光栅化质量档位（见 [`RenderQuality`]）。
+    #[must_use]
+    pub fn with_quality(mut self, quality: RenderQuality) -> Self {
+        self.quality = quality;
+        self
+    }
+
+    /// 设置字形 hinting 缓存保留的实例数（上游默认 16）。
+    ///
+    /// 一帧内字体/字号/变体组合数超过该值时，实例会被频繁淘汰并重建（每次数十微秒）。
+    /// 必须在**首次渲染前**调用：它会重建资源缓存。
+    #[must_use]
+    pub fn with_hint_cache(mut self, max_instances: usize) -> Self {
+        self.resources = Resources::with_hint_cache_config(vello_cpu::HintCacheConfig {
+            max_instances: max_instances.max(1),
+        });
+        self
+    }
+
+    /// 改变输出画布尺寸（保留字体 / 字形图集缓存）。
+    ///
+    /// 连续帧复用同一个 renderer 时，窗口尺寸变化必须调这里，否则
+    /// [`Self::render_scene_to_pixmap`] 仍按构造时的尺寸输出。
+    pub fn resize(&mut self, width: u32, height: u32) {
+        let w = width.min(u16::MAX as u32);
+        let h = height.min(u16::MAX as u32);
+        if (w, h) == (self.width, self.height) {
+            return;
+        }
+        self.ctx.reset_with(vello_cpu::ResetOptions {
+            size: Some((w.max(1) as u16, h.max(1) as u16)),
+            shrink: false,
+        });
+        self.width = w;
+        self.height = h;
     }
 
     /// Explicit background color; when unset, [`Scene::background`] is used.
@@ -109,6 +203,11 @@ impl VelloPixmapRenderer {
     /// `preserveAspectRatio="xMidYMid meet"` (uniform scale plus centering), then that viewport is
     /// scaled up by `scene.scale` — i.e. `scale` is a pure *density* knob, never a silent
     /// enlargement of the canvas.
+    ///
+    /// A zero size means "unset": the scene's `width` × `height` is used instead (same contract as
+    /// `SvgRenderer::new(0.0, 0.0)`), so a renderer built before the scene is known still produces
+    /// a correctly sized bitmap. Note that `scene.scale` is *not* applied here even in that case —
+    /// the raster side treats the scene's coordinates as final device pixels.
     pub fn render_scene_to_pixmap(&mut self, scene: &Scene) -> Pixmap {
         // Output canvas = the size given at construction (clamped to vello_cpu's u16 range).
         //
@@ -116,8 +215,9 @@ impl VelloPixmapRenderer {
         // scene at final pixel size and passes `scene.width` straight in while also recording
         // `scene.scale = dpi / 72` as metadata — applying it here would enlarge the canvas a
         // second time. Pixel density is the caller's choice via the constructor.
-        let out_w = clamp_canvas(self.width as f64);
-        let out_h = clamp_canvas(self.height as f64);
+        let (req_w, req_h) = self.canvas_request(scene);
+        let out_w = clamp_canvas(req_w);
+        let out_h = clamp_canvas(req_h);
         // The viewport equals the canvas, so `meet` centres the scene exactly as before and the
         // region origin is zero — this path stays bit-identical to the pre-0.3.2 implementation.
         let viewport = (f64::from(out_w), f64::from(out_h));
@@ -156,32 +256,71 @@ impl VelloPixmapRenderer {
         self.render_frame(scene, viewport, origin, out_w, out_h)
     }
 
-    /// Shared implementation of [`Self::render_scene_to_pixmap`] and
-    /// [`Self::render_scene_region`].
+    /// 质量档位 → 上游 `RenderMode`。
     ///
-    /// `out_w` / `out_h` are the canvas (= returned bitmap) size, `viewport` is the reference
-    /// size the `meet` fit maps the scene onto, and `origin` is the device-pixel offset of this
-    /// canvas inside the full frame (subtracted last, so it never influences scaling).
-    fn render_frame(
+    /// `Quality` 需要 `f32_pipeline`（本 crate 的 `raster-quality` feature）；未开启时退化为
+    /// `OptimizeSpeed`，否则上游会走不通的路径。
+    fn render_mode(&self) -> vello_cpu::RenderMode {
+        match self.quality {
+            RenderQuality::Speed => vello_cpu::RenderMode::OptimizeSpeed,
+            RenderQuality::Quality => {
+                if cfg!(feature = "raster-quality") {
+                    vello_cpu::RenderMode::OptimizeQuality
+                } else {
+                    vello_cpu::RenderMode::OptimizeSpeed
+                }
+            }
+        }
+    }
+
+    /// The canvas size requested at construction, falling back to the scene's size when the
+    /// renderer was built with a zero dimension ("unset").
+    fn canvas_request(&self, scene: &Scene) -> (f64, f64) {
+        if self.width == 0 || self.height == 0 {
+            (scene.width.max(0.0), scene.height.max(0.0))
+        } else {
+            (self.width as f64, self.height as f64)
+        }
+    }
+
+    /// Prepare a frame: reset the context, paint the background and return the **base transform**
+    /// (scene user space → device pixels of this canvas).
+    ///
+    /// The base transform is handed back instead of being stored: the traversal carries it in
+    /// [`DrawCtx`], so the backend has no drawing state between calls.
+    ///
+    /// Scene coordinates (scene.width × scene.height) map to the pixel coordinates of the **full
+    /// viewport**, with `scene.scale` acting as the pixel density — the exact contract of the SVG
+    /// backend, where the output size is `width/height` and the drawing coordinate system is
+    /// `viewBox = 输出尺寸 / scale`:
+    ///
+    ///   1. scene → viewBox (viewport/scale), via `preserveAspectRatio="xMidYMid meet"`
+    ///      (uniform scale + centering; scaling by width alone would overflow / crop the vertical
+    ///      axis whenever the aspect ratios differ).
+    ///   2. viewBox → device pixels, uniformly by `scale`.
+    ///   3. device pixels → this canvas, by subtracting `origin` (a pure translate, so the fit
+    ///      above stays independent of the region size).
+    fn begin_frame(
         &mut self,
         scene: &Scene,
         viewport: (f64, f64),
         origin: (f64, f64),
         out_w: u16,
         out_h: u16,
-    ) -> Pixmap {
-        // Clear the previous frame's scene and state (including the transform stack, to avoid
-        // residue after an abnormal interruption of the previous frame).
+    ) -> vello_cpu::kurbo::Affine {
+        // Clear the previous frame's scene (glyph / atlas caches in `Resources` are kept).
         if self.ctx.width() != out_w || self.ctx.height() != out_h {
-            self.ctx.reset_and_resize(out_w, out_h);
+            self.ctx.reset_with(vello_cpu::ResetOptions {
+                size: Some((out_w, out_h)),
+                shrink: false,
+            });
         } else {
             self.ctx.reset();
         }
-        self.transform_stack.clear();
-        self.color_matrices.clear();
-        self.antialias_stack.clear();
         // Restore the default (area anti-aliased) state explicitly: `ctx.reset()` is not
         // documented to reset the aliasing threshold, and a previous frame may have left it off.
+        // NOTE(vello-0.6): 帧级复位将变成 settings 的一部分（构造时确定），此行删除；
+        // 同时逐节点的 `antialias` 在栅格端降级为整帧粒度（见 SceneNode::antialias 文档）。
         self.ctx.set_aliasing_threshold(None);
 
         // Background: fall back to the scene's background (the Scene is the authoritative IR);
@@ -195,17 +334,6 @@ impl VelloPixmapRenderer {
             self.ctx.fill_rect(&rect);
         }
 
-        // Scene coordinates (scene.width × scene.height) must map to the pixel coordinates of
-        // the **full viewport**, with `scene.scale` acting as the pixel density — the exact
-        // contract of the SVG backend, where the output size is `width/height` and the drawing
-        // coordinate system is `viewBox = 输出尺寸 / scale`:
-        //
-        //   1. scene → viewBox (viewport/scale), via `preserveAspectRatio="xMidYMid meet"`
-        //      (uniform scale + centering; scaling by width alone would overflow / crop the
-        //      vertical axis whenever the aspect ratios differ).
-        //   2. viewBox → device pixels, uniformly by `scale`.
-        //   3. device pixels → this canvas, by subtracting `origin` (a pure translate, so the
-        //      fit above stays independent of the region size).
         let density = if scene.scale.is_finite() && scene.scale > 0.0 {
             scene.scale
         } else {
@@ -223,20 +351,45 @@ impl VelloPixmapRenderer {
             (1.0, 0.0, 0.0)
         };
         let fit = vello_cpu::kurbo::Affine::new([s, 0.0, 0.0, s, tx, ty]);
-        let base = vello_cpu::kurbo::Affine::translate((-origin.0, -origin.1))
+        vello_cpu::kurbo::Affine::translate((-origin.0, -origin.1))
             * vello_cpu::kurbo::Affine::scale(density)
-            * fit;
-        self.ctx.set_transform(base);
-        self.transform_stack.push(base);
-        // Delegate the default traversal (sorting + Group recursion + node attributes + local
-        // transform).
-        self.render_scene(scene);
-        if self.transform_stack.pop().is_some() {
-            self.ctx.set_transform(vello_cpu::kurbo::Affine::IDENTITY);
-        }
+            * fit
+    }
+
+    /// Shared implementation of [`Self::render_scene_to_pixmap`] and
+    /// [`Self::render_scene_region`].
+    ///
+    /// `out_w` / `out_h` are the canvas (= returned bitmap) size, `viewport` is the reference
+    /// size the `meet` fit maps the scene onto, and `origin` is the device-pixel offset of this
+    /// canvas inside the full frame (subtracted last, so it never influences scaling).
+    fn render_frame(
+        &mut self,
+        scene: &Scene,
+        viewport: (f64, f64),
+        origin: (f64, f64),
+        out_w: u16,
+        out_h: u16,
+    ) -> Pixmap {
+        let base = self.begin_frame(scene, viewport, origin, out_w, out_h);
+        // Delegate the default traversal with the base transform **explicitly**: the backend
+        // keeps no drawing state of its own.
+        self.render_scene_with_ctx(
+            scene,
+            &DrawCtx {
+                transform: Transform::from_kurbo(base),
+                ..DrawCtx::IDENTITY
+            },
+        );
 
         let mut vello_pixmap = VelloPixmap::new(out_w, out_h);
-        self.ctx.render(&mut vello_pixmap, &mut self.resources);
+        let rasterizer = vello_cpu::RasterizerSettings {
+            render_mode: self.render_mode(),
+            ..Default::default()
+        };
+        // 多线程渲染模式必须先 flush（单线程为 no-op）；无状态 API 同样要求在 rasterize 前 flush。
+        let Self { ctx, resources, .. } = self;
+        ctx.flush();
+        ctx.render_with(&mut vello_pixmap, resources, rasterizer);
         // vello 的 Pixmap 是**预乘** RGBA8；对外统一返回 lievisual 自有的**非预乘** RGBA8
         // [`crate::Pixmap`]（与 PNG / SVG 内嵌及其它后端同语义），使下游无需依赖 vello_cpu。
         let data = pixmap_to_rgba8(&vello_pixmap);
@@ -258,32 +411,29 @@ impl VelloPixmapRenderer {
         self.render_scene_to_pixmap(scene).to_png()
     }
 
-    /// Convert a lievisual color to a vello color, with the **active colour matrix baked in**.
+    /// Set the drawing state for one call from `ctx` (transform + aliasing).
+    ///
+    /// With a stateless upstream API (vello PR #2121) the transform would simply be an argument of
+    /// every draw call; today's `vello_cpu` is still stateful, so this adapter **re-states** it
+    /// before each call — from the single source of truth (`DrawCtx`), never from a mirrored
+    /// stack of its own.
+    // NOTE(vello-0.6): 整个函数都将删除 —— 变换与 mask 成为绘制参数，AA 进入 settings，
+    // 适配层不再需要「每笔重新声明状态」这一步。
+    fn set_ctx(&mut self, ctx: &DrawCtx) {
+        self.ctx.set_transform(ctx.affine());
+        self.ctx
+            .set_aliasing_threshold(if ctx.antialias { None } else { Some(0) });
+    }
+
+    /// Convert a lievisual color to a vello color, with the accumulated colour matrix baked in.
     ///
     /// Node / layer opacity is deliberately **not** baked into the color: it is applied as an
-    /// isolated compositing layer (see [`Renderer::push_opacity`]) so a scope's sub-shapes
+    /// isolated compositing layer (see [`Renderer::push_composite`]) so a scope's sub-shapes
     /// composite before the alpha is scaled — matching the SVG backend's `<g opacity>`. A colour
     /// matrix *is* baked (the SVG backend does the same), so both agree pixel for pixel; see
     /// [`crate::scene::ColorMatrix`].
-    fn to_vello(&self, color: &Color) -> AlphaColor<vello_cpu::color::Srgb> {
-        vello_color(&self.current_color_matrix().apply(*color))
-    }
-
-    /// The currently active scene (composed) transform: the top of the stack, or identity when
-    /// no transform is applied.
-    fn current_transform(&self) -> vello_cpu::kurbo::Affine {
-        self.transform_stack
-            .last()
-            .copied()
-            .unwrap_or(vello_cpu::kurbo::Affine::IDENTITY)
-    }
-
-    /// The colour matrix currently baked into paint colours (identity outside such a scope).
-    fn current_color_matrix(&self) -> ColorMatrix {
-        self.color_matrices
-            .last()
-            .copied()
-            .unwrap_or(ColorMatrix::IDENTITY)
+    fn to_vello(&self, color: &Color, ctx: &DrawCtx) -> AlphaColor<vello_cpu::color::Srgb> {
+        vello_color(&ctx.paint_color(*color))
     }
 
     /// Set the current brush according to `Fill` (Solid / linear / radial gradient).
@@ -291,37 +441,46 @@ impl VelloPixmapRenderer {
     /// [`Fill::Sketch`] is *not* painted here — a hand-drawn fill is pen strokes, not a brush;
     /// it goes through [`Self::paint_sketch_fill`]. This arm only exists so an accidental direct
     /// call degrades to the pen colour instead of doing nothing.
-    fn set_fill(&mut self, fill: &Fill) {
-        let scene_transform = self.current_transform();
-        let matrix = self.current_color_matrix();
-        apply_fill(&mut self.ctx, scene_transform, fill, matrix);
+    // NOTE(vello-0.6): 改为返回 `Paint` 值（`Paint::from(gradient).with_transform(..)`），
+    // 渐变/图片的用户空间语义靠 paint transform = inverse(形状变换) 保持；
+    // 届时 `reset_paint_transform` 的四处调用全部消失。
+    fn set_fill(&mut self, fill: &Fill, ctx: &DrawCtx) {
+        apply_fill(&mut self.ctx, ctx.affine(), fill, ctx.color_matrix);
     }
 
     /// Rasterize a mask into a canvas-sized [`vello_cpu::Mask`] (device space).
     ///
-    /// The mask shape/paint are drawn with the node's current transform, so the shape is in the
-    /// node's local coordinates — the same space the masked content is drawn in. A new bitmap is
-    /// built per masked node (masks are comparatively rare; caching is a possible optimisation).
-    fn build_mask(&self, mask: &crate::scene::Mask) -> vello_cpu::Mask {
+    /// The mask shape is drawn with the current call's transform, so it is in the same local space
+    /// as the masked content. A new bitmap is built per masked node (masks are comparatively rare;
+    /// caching is a possible optimisation).
+    fn build_mask(&self, mask: &crate::scene::Mask, ctx: &DrawCtx) -> vello_cpu::Mask {
         let (w, h) = (self.ctx.width(), self.ctx.height());
-        let scene_transform = self.current_transform();
-        let mut ctx = RenderContext::new(w, h);
-        ctx.set_transform(scene_transform);
+        let mut mask_ctx = RenderContext::new(w, h);
+        mask_ctx.set_transform(ctx.affine());
         // A mask's paint is *scope machinery*, not subtree content: never colour-filtered.
-        apply_fill(&mut ctx, scene_transform, &mask.fill, ColorMatrix::IDENTITY);
-        ctx.fill_path(&mask.shape.to_bezpath());
+        apply_fill(&mut mask_ctx, ctx.affine(), &mask.fill, ColorMatrix::IDENTITY);
+        mask_ctx.fill_path(&mask.shape.to_bezpath());
         let mut pm = VelloPixmap::new(w, h);
         let mut resources = Resources::new();
-        ctx.render(&mut pm, &mut resources);
+        // 多线程渲染模式必须先 flush 才能光栅化（单线程为 no-op）。
+        mask_ctx.flush();
+        mask_ctx.render(&mut pm, &mut resources);
         vello_cpu::Mask::new_alpha(&pm)
     }
 
     /// Unified drawing: fill (any type) + optional stroke (including dashes).
-    fn paint_path(&mut self, path: &BezPath, style: &FillStrokeStyle) {
+    fn paint_path(&mut self, path: &BezPath, style: &FillStrokeStyle, ctx: &DrawCtx) {
+        self.set_ctx(ctx);
+        // 逐图元混合（`FillStrokeStyle::blend`）：填充与描边各自与当前背景合成。
+        // NOTE(vello-0.6)：改为 `Paint::with_blend_mode(..)` 随画笔传入，届时无需复位。
+        let blend = style.effective_blend();
+        if let Some(mode) = blend {
+            self.ctx.set_blend_mode(to_peniko_blend(mode));
+        }
         match &style.fill {
-            Some(Fill::Sketch(sf)) => self.paint_sketch_fill(path, sf),
+            Some(Fill::Sketch(sf)) => self.paint_sketch_fill(path, sf, ctx),
             Some(fill) => {
-                self.set_fill(fill);
+                self.set_fill(fill, ctx);
                 self.ctx.fill_path(path);
                 // A gradient fill set a user-space paint transform; reset it after drawing.
                 self.ctx.reset_paint_transform();
@@ -329,9 +488,14 @@ impl VelloPixmapRenderer {
             None => {}
         }
         if let Some(s) = &style.stroke {
-            self.ctx.set_paint(self.to_vello(&s.color));
+            self.ctx.set_paint(self.to_vello(&s.color, ctx));
             self.ctx.set_stroke(s.to_kurbo());
             self.ctx.stroke_path(path);
+        }
+        // 复位为默认混合（src-over），避免污染后续图元（无状态上层，适配层自己保证）。
+        if blend.is_some() {
+            self.ctx
+                .set_blend_mode(vello_cpu::peniko::BlendMode::default());
         }
     }
 
@@ -340,13 +504,16 @@ impl VelloPixmapRenderer {
     /// vello has no `<pattern>` equivalent, so the fill is materialised — but the naive "one clip
     /// per stroke" would open hundreds of mask layers for a single shape. Everything belonging
     /// to one element is therefore batched into **one** path under a single clip push/pop.
-    fn paint_sketch_fill(&mut self, path: &BezPath, sf: &SketchFill) {
+    fn paint_sketch_fill(&mut self, path: &BezPath, sf: &SketchFill, ctx: &DrawCtx) {
         let bbox = path.bounding_box();
         if !bbox.is_finite() || bbox.width() <= 0.0 || bbox.height() <= 0.0 {
             return;
         }
+        // A hand-drawn fill is drawn in its own pen colour; keep the accumulated colour matrix
+        // so the two backends agree.
+        let color = self.to_vello(&sf.color, ctx);
         let cap = crate::sketch::fill::HARD_CAP;
-        self.ctx.set_paint(self.to_vello(&sf.color));
+        self.ctx.set_paint(color);
         self.ctx.push_clip_path(path);
         if crate::sketch::fill::is_stroke_style(sf) {
             let mut strokes = BezPath::new();
@@ -381,10 +548,47 @@ impl VelloPixmapRenderer {
         }
         self.ctx.pop_clip();
     }
+
+    /// vello 字体句柄：按 `(blob id, face 索引)` 缓存，跨帧复用。
+    ///
+    /// - 字体字节是 `Blob<u8>`（内部 `Arc`），交给 peniko 只是共享同一份资源，零拷贝；
+    /// - 字体集合（ttc / otc）内的索引取 `run.font_index`，而不是恒为 0——否则多 face
+    ///   字体会用错字形（SVG 端由浏览器按 family 选面，PDF 端按 index 嵌入，两边都会对不上）。
+    fn font_data_for(&mut self, run: &crate::text::TextRun) -> vello_cpu::peniko::FontData {
+        let key = (run.font_data.id(), run.font_index);
+        if let Some(data) = self.font_cache.get(&key) {
+            return data.clone();
+        }
+        let data = vello_cpu::peniko::FontData::new(run.font_data.clone(), run.font_index);
+        self.font_cache.insert(key, data.clone());
+        data
+    }
 }
 
 impl Renderer for VelloPixmapRenderer {
-    fn draw_rect(&mut self, rect: Rect, style: &FillStrokeStyle) {
+    fn render_scene(&mut self, scene: &Scene) {
+        // Same contract as `render_scene_to_pixmap` (reset + background + base transform), minus
+        // the pixel extraction: a caller that wants the bitmap uses that method.
+        let (req_w, req_h) = self.canvas_request(scene);
+        let out_w = clamp_canvas(req_w);
+        let out_h = clamp_canvas(req_h);
+        let base = self.begin_frame(
+            scene,
+            (f64::from(out_w), f64::from(out_h)),
+            (0.0, 0.0),
+            out_w,
+            out_h,
+        );
+        self.render_scene_with_ctx(
+            scene,
+            &DrawCtx {
+                transform: Transform::from_kurbo(base),
+                ..DrawCtx::IDENTITY
+            },
+        );
+    }
+
+    fn draw_rect(&mut self, rect: Rect, style: &FillStrokeStyle, ctx: &DrawCtx) {
         // 统一转路径绘制，以支持渐变填充与虚线描边。
         let mut path = BezPath::new();
         path.move_to((rect.min_x(), rect.min_y()));
@@ -392,25 +596,26 @@ impl Renderer for VelloPixmapRenderer {
         path.line_to((rect.max_x(), rect.max_y()));
         path.line_to((rect.min_x(), rect.max_y()));
         path.close_path();
-        self.paint_path(&path, style);
+        self.paint_path(&path, style, ctx);
     }
 
-    fn draw_circle(&mut self, center: Point, radius: f64, style: &FillStrokeStyle) {
+    fn draw_circle(&mut self, center: Point, radius: f64, style: &FillStrokeStyle, ctx: &DrawCtx) {
         let circle = Circle::new(VPoint::new(center.x, center.y), radius);
         let path = circle.to_path(0.1);
-        self.paint_path(&path, style);
+        self.paint_path(&path, style, ctx);
     }
 
-    fn draw_line(&mut self, start: Point, end: Point, style: &Stroke) {
+    fn draw_line(&mut self, start: Point, end: Point, style: &Stroke, ctx: &DrawCtx) {
         let mut path = BezPath::new();
         path.move_to(VPoint::new(start.x, start.y));
         path.line_to(VPoint::new(end.x, end.y));
-        self.ctx.set_paint(self.to_vello(&style.color));
+        self.set_ctx(ctx);
+        self.ctx.set_paint(self.to_vello(&style.color, ctx));
         self.ctx.set_stroke(style.to_kurbo());
         self.ctx.stroke_path(&path);
     }
 
-    fn draw_polyline(&mut self, points: &[Point], style: &Stroke) {
+    fn draw_polyline(&mut self, points: &[Point], style: &Stroke, ctx: &DrawCtx) {
         if points.len() < 2 {
             return;
         }
@@ -419,12 +624,13 @@ impl Renderer for VelloPixmapRenderer {
         for p in &points[1..] {
             path.line_to(VPoint::new(p.x, p.y));
         }
-        self.ctx.set_paint(self.to_vello(&style.color));
+        self.set_ctx(ctx);
+        self.ctx.set_paint(self.to_vello(&style.color, ctx));
         self.ctx.set_stroke(style.to_kurbo());
         self.ctx.stroke_path(&path);
     }
 
-    fn draw_path(&mut self, path: &BezPath, style: &FillStrokeStyle, closed: bool) {
+    fn draw_path(&mut self, path: &BezPath, style: &FillStrokeStyle, closed: bool, ctx: &DrawCtx) {
         let path = if closed {
             let mut p = path.clone();
             p.close_path();
@@ -432,7 +638,7 @@ impl Renderer for VelloPixmapRenderer {
         } else {
             path.clone()
         };
-        self.paint_path(&path, style);
+        self.paint_path(&path, style, ctx);
     }
 
     fn draw_gradient_path(
@@ -440,39 +646,39 @@ impl Renderer for VelloPixmapRenderer {
         path: &BezPath,
         gradient: &LinearGradient,
         stroke: Option<&Stroke>,
+        ctx: &DrawCtx,
     ) {
         use vello_cpu::peniko::{GradientKind, LinearGradientPosition};
         let kind = GradientKind::Linear(LinearGradientPosition::new(
             VPoint::new(gradient.start.x, gradient.start.y),
             VPoint::new(gradient.end.x, gradient.end.y),
         ));
-        let scene_transform = self.current_transform();
-        let matrix = self.current_color_matrix();
+        self.set_ctx(ctx);
         set_gradient_paint(
             &mut self.ctx,
-            scene_transform,
+            ctx.affine(),
             kind,
             &gradient.stops,
             gradient.spread,
-            matrix,
+            ctx.color_matrix,
         );
         self.ctx.fill_path(path);
         // 渐变 fill 设置了 user-space paint transform，绘制后复位。
         self.ctx.reset_paint_transform();
 
         if let Some(s) = stroke {
-            self.ctx.set_paint(self.to_vello(&s.color));
+            self.ctx.set_paint(self.to_vello(&s.color, ctx));
             self.ctx.set_stroke(s.to_kurbo());
             self.ctx.stroke_path(path);
         }
     }
 
-    fn draw_image(&mut self, image: &crate::SceneImage, frame: Rect, opacity: f64) {
+    fn draw_image(&mut self, image: &crate::SceneImage, frame: Rect, opacity: f64, ctx: &DrawCtx) {
         let src = &image.pixmap;
         if src.width() == 0 || src.height() == 0 {
             return;
         }
-        // 图片自身的 opacity 单独作用于此位图；节点 / 图层的 opacity 由 `push_opacity`
+        // 图片自身的 opacity 单独作用于此位图；节点 / 图层的 opacity 由 `push_composite`
         // 推入的隔离层负责（不再逐图元乘 alpha）。
         let op = opacity.clamp(0.0, 1.0);
         if op <= 0.0 {
@@ -505,7 +711,7 @@ impl Renderer for VelloPixmapRenderer {
         };
 
         // 画布之外的图片无需绘制：先做可见性剔除，省掉后续的大块位图分配与 blit。
-        let t = self.current_transform();
+        let t = ctx.affine();
         let (canvas_w, canvas_h) = (self.ctx.width() as f64, self.ctx.height() as f64);
         let corners = [
             t * VPoint::new(fx, fy),
@@ -556,8 +762,8 @@ impl Renderer for VelloPixmapRenderer {
         );
 
         // 应用整体 opacity：预乘到 alpha 通道（frame 透明底，src-over 合成正确）。
-        // 位图以 **预乘 RGBA8 字节** 构造：vello_cpu 0.4 的 `Pixmap::from_parts` 收 `Vec<u8>`
-        // （旧版收 `Vec<PremulRgba8>`），配合默认 `PixelMetadata`（已预乘 + 可能含透明）。
+        // 位图以 **预乘 RGBA8 字节** 构造：`Pixmap::from_parts` 收 `Vec<u8>`，配合
+        // `PixelMetadata`（已预乘 + 可能含透明）。
         let mut dest_pixels: Vec<u8> = vec![0u8; (frame_w * frame_h * 4) as usize];
         let src_pixels: Vec<[u8; 4]> = rgba
             .as_chunks::<4>()
@@ -607,6 +813,7 @@ impl Renderer for VelloPixmapRenderer {
             image: vello_cpu::ImageSource::Pixmap(std::sync::Arc::new(dest_pixmap)),
             sampler: vello_cpu::peniko::ImageSampler::default(),
         };
+        self.set_ctx(ctx);
         self.ctx.set_paint(brush);
         // Image paint 以 pixmap 像素坐标 (0,0) 起始绘制；用 paint transform 把它平移到
         // frame 原点（frame 大小即为裁剪框）。位图按 1/k 分辨率栅格化，故再放大 k 倍
@@ -625,6 +832,7 @@ impl Renderer for VelloPixmapRenderer {
         position: Point,
         style: &TextStyle,
         layout: Option<&crate::text::TextLayout>,
+        ctx: &DrawCtx,
     ) {
         use vello_cpu::kurbo::Affine;
 
@@ -639,7 +847,7 @@ impl Renderer for VelloPixmapRenderer {
             }
         };
 
-        // 局部变换：若节点带 transform，已由 push_transform 处理；这里仅处理文本自身旋转。
+        // 局部变换：节点 transform 已在 `ctx` 里合成好；这里只叠加文本自身的旋转。
         // 锚点语义（canvas fillText）：把文本块在局部坐标中平移 (dx, dy)，使锚点落在
         // position。dx 由 align（水平），dy 由 baseline（垂直）决定；旋转绕锚点。
         let m = crate::text::layout_metrics(layout);
@@ -649,41 +857,32 @@ impl Renderer for VelloPixmapRenderer {
             crate::text::TextAlign::Right => -m.width,
         };
         let dy = -style.baseline.anchor_offset(&m) - style.baseline_shift;
-        let transform = Affine::translate((position.x, position.y))
+        let text_transform = Affine::translate((position.x, position.y))
             * Affine::rotate(style.rotation)
             * Affine::translate((dx, dy));
 
-        // 文本背景（行内高亮）：在 layout 局部坐标 [0,0]×[w,h] 画矩形，经 transform
-        // 映射到节点坐标，与 glyph 精确定位一致。注意：背景在 push 文本变换**之前**
-        // 绘制——bg_rect 已手工变换到场景坐标，且 draw_rect 内部还会应用当前 ctx
-        // transform，提前 push 会双重施加。
+        // 文本背景（行内高亮）：在 layout 局部坐标 [0,0]×[w,h] 画矩形，经 text_transform
+        // 映射到节点坐标，与 glyph 精确定位一致。走 `draw_rect` 时用的是 `ctx`（不含文本
+        // 变换），因此这里把矩形手工变换到节点坐标后再画。
         if let Some(bg) = style.background_color {
-            // kurbo Affine 不支持直接乘 Rect，手动变换对角点得 AABB。
-            let p0 = transform * VPoint::new(0.0, 0.0);
-            let p1 = transform * VPoint::new(m.width, m.height);
+            let p0 = text_transform * VPoint::new(0.0, 0.0);
+            let p1 = text_transform * VPoint::new(m.width, m.height);
             let bg_rect = Rect::from_points(p0, p1);
             let style = crate::scene::FillStrokeStyle::fill(bg);
-            self.draw_rect(bg_rect, &style);
+            self.draw_rect(bg_rect, &style, ctx);
         }
 
-        // 文本块变换（旋转绕锚点 + align/baseline 锚点平移）必须作为**整个 glyph run
-        // 的 scene transform**经 `set_transform` 生效，与 Group 的 push_transform
-        // 同构（与父变换复合后入栈，画完 pop 恢复）。
-        //
-        // 历史坑：曾把该变换传给 glifo 的 `glyph_transform`——那是**逐字形**、在
-        // glyph 定位之后才施加的 transform（官方用途仅为 skew 伪造斜体，见
-        // `DrawProps::positioned_transform`：位置只过 run transform 的线性部分，
-        // 轮廓过 run*glyph 全量）。于是每个字符绕**自身**位置旋转、字符间的相对
-        // 位置却不旋转，表现为"PNG 里单个字符旋转"，而 SVG 的
-        // `<text transform="rotate(...)">` 是整体旋转——两端不一致。
-        let combined = match self.transform_stack.last() {
-            Some(parent) => *parent * transform,
-            None => transform,
-        };
-        self.ctx.set_transform(combined);
-        self.transform_stack.push(combined);
-
+        // 文本块的最终变换 = 累积变换 ∘ 文本自身变换（旋转绕锚点 + 锚点平移 + 设备映射）。
+        let base = ctx.affine() * text_transform;
         for line in &layout.lines {
+            // 字形坐标相对**各自行首**（`Glyph::y` 是行内偏移），行与行之间的位移只存在于
+            // `line.bounds.min_y()`。少了这一步，多行文本会全部叠在第一行上（栅格端糊成一
+            // 团），而 SVG 端按 `<tspan dy>` 正常分行——两端不一致。
+            self.ctx
+                .set_transform(base * Affine::translate((0.0, line.bounds.min_y())));
+            self.ctx
+                .set_aliasing_threshold(if ctx.antialias { None } else { Some(0) });
+
             for run in &line.runs {
                 let glyphs: Vec<vello_cpu::Glyph> = run
                     .glyphs
@@ -698,14 +897,13 @@ impl Renderer for VelloPixmapRenderer {
                     continue;
                 }
 
-                // 从自闭环的字体字节构造 vello 字体（与 parley/vello 共享同一 peniko FontData）。
-                let font_data = vello_cpu::peniko::FontData::new(
-                    vello_cpu::peniko::Blob::from(run.font_data.as_ref().clone()),
-                    0,
-                );
-                self.ctx.set_paint(self.to_vello(&run.color));
-                // vello_cpu 0.4：`fill_glyphs` 返回 `Result`——个别字形失败时为 Err，
-                // 但其余字形仍会绘制；这里按"尽力绘制"处理，忽略错误。
+                // 字体按 `Blob` 的稳定 id 缓存：跨 run / 跨帧复用同一个 vello FontData，
+                // 既不做字节复制（中文/图标字体常有 10–20 MB），也不重复解析。
+                let font_data = self.font_data_for(run);
+                self.ctx.set_paint(self.to_vello(&run.color, ctx));
+                // `fill_glyphs` 返回 `Result`——个别字形失败时为 Err，但其余字形仍会绘制；
+                // 这里按"尽力绘制"处理，忽略错误。
+                // NOTE(vello-0.6): `glyph_run` 增加 paint / transform / mask 参数。
                 let _ = self
                     .ctx
                     .glyph_run(&mut self.resources, &font_data)
@@ -713,123 +911,74 @@ impl Renderer for VelloPixmapRenderer {
                     .fill_glyphs(glyphs.into_iter());
             }
         }
-
-        self.pop_transform();
     }
 
-    fn push_transform(&mut self, t: Transform) {
-        use vello_cpu::kurbo::Affine;
-        let a = Affine::new([t.a, t.b, t.c, t.d, t.e, t.f]);
-        let combined = match self.transform_stack.last() {
-            Some(parent) => *parent * a,
-            None => a,
-        };
-        self.ctx.set_transform(combined);
-        self.transform_stack.push(combined);
-    }
-
-    fn pop_transform(&mut self) {
-        self.transform_stack.pop();
-        match self.transform_stack.last() {
-            Some(t) => self.ctx.set_transform(*t),
-            None => self.ctx.set_transform(vello_cpu::kurbo::Affine::IDENTITY),
+    // NOTE(vello-0.6): 四个 push_layer + push_clip_path 收敛为一次
+    // `push_layer(Layer::default().with_opacity/…with_clip(&path), ctx.affine())`；
+    // `Composite` 的字段与 `Layer` 一一对应，pop 侧与之对称。
+    fn push_composite(&mut self, composite: &crate::render::Composite<'_>, ctx: &DrawCtx) {
+        // 作用域组合顺序与 IR 文档一致（由内到外 clip → filter → opacity → blend → mask），
+        // 每个属性都来自同一个 `Composite`，`pop_composite` 用同一份描述逆序收尾。
+        self.set_ctx(ctx);
+        if let Some(clip) = composite.clip {
+            // vello_cpu 的 clip 路径按当前 transform 应用；`set_ctx` 刚把变换设成该作用域的
+            // 累积变换，因此 clip 与子树处于同一坐标系。
+            //
+            // 复用 scratch 缓冲：每个复合作用域都要一份 clip 路径，`to_bezpath_into` 把
+            // "每次分配一个 BezPath"降为零分配（拆分字段借用，避免同时借 self 两处）。
+            let Self { ctx: vctx, clip_scratch, .. } = self;
+            clip.to_bezpath_into(clip_scratch);
+            vctx.push_clip_path(clip_scratch);
+        }
+        if let Some(filter) = composite.filter {
+            self.ctx
+                .push_layer(None, None, None, None, Some(to_vello_filter(filter)));
+        }
+        if composite.opacity != 1.0 {
+            // Isolated layer: the alpha scales the *composited result* of the scope, so a node /
+            // layer with overlapping children matches SVG's `<g opacity>`.
+            self.ctx.push_layer(
+                None,
+                None,
+                Some(composite.opacity.clamp(0.0, 1.0) as f32),
+                None,
+                None,
+            );
+        }
+        if !composite.blend_mode.is_normal() {
+            // Isolated blend layer: the scope's content is composited with the backdrop using
+            // `mode` (matching SVG `mix-blend-mode`).
+            self.ctx.push_layer(
+                None,
+                Some(to_peniko_blend(composite.blend_mode)),
+                None,
+                None,
+                None,
+            );
+        }
+        if let Some(mask) = composite.mask {
+            // The mask is a canvas-sized alpha bitmap applied when compositing the layer.
+            let m = self.build_mask(mask, ctx);
+            self.ctx.push_layer(None, None, None, Some(m), None);
         }
     }
 
-    fn push_opacity(&mut self, opacity: f64) {
-        // Isolated layer: the alpha scales the *composited result* of the scope, so a node /
-        // layer with overlapping children matches SVG's `<g opacity>` (the previous
-        // per-primitive alpha multiplication darkened overlaps).
-        self.ctx
-            .push_layer(None, None, Some(opacity.clamp(0.0, 1.0) as f32), None, None);
-    }
-
-    fn pop_opacity(&mut self) {
-        self.ctx.pop_layer();
-    }
-
-    fn push_blend(&mut self, mode: BlendMode) {
-        // Isolated blend layer: the scope's content is composited with the backdrop using `mode`
-        // (matching SVG `mix-blend-mode`).
-        self.ctx
-            .push_layer(None, Some(to_peniko_blend(mode)), None, None, None);
-    }
-
-    fn pop_blend(&mut self) {
-        self.ctx.pop_layer();
-    }
-
-    fn push_mask(&mut self, mask: &crate::scene::Mask) {
-        // The mask is a canvas-sized alpha bitmap applied when compositing the layer.
-        let m = self.build_mask(mask);
-        self.ctx.push_layer(None, None, None, Some(m), None);
-    }
-
-    fn pop_mask(&mut self) {
-        self.ctx.pop_layer();
-    }
-
-    fn push_filter(&mut self, filter: &crate::scene::Filter) {
-        self.ctx
-            .push_layer(None, None, None, None, Some(to_vello_filter(filter)));
-    }
-
-    fn pop_filter(&mut self) {
-        self.ctx.pop_layer();
-    }
-
-    fn push_color_matrix(&mut self, matrix: ColorMatrix) {
-        // Compose with the enclosing scope: a child's matrix is applied to the raw colours, its
-        // ancestors' afterwards (matching the SVG backend).
-        let composed = match self.color_matrices.last() {
-            Some(outer) => matrix.then(*outer),
-            None => matrix,
-        };
-        self.color_matrices.push(composed);
-    }
-
-    fn pop_color_matrix(&mut self) {
-        self.color_matrices.pop();
-    }
-
-    fn push_antialias(&mut self, enabled: bool) {
-        self.antialias_stack.push(enabled);
-        // vello: `None` = area (anti-aliased) coverage, `Some(threshold)` = binary coverage.
-        self.ctx
-            .set_aliasing_threshold(if enabled { None } else { Some(0) });
-    }
-
-    fn pop_antialias(&mut self) {
-        self.antialias_stack.pop();
-        let enabled = self.antialias_stack.last().copied().unwrap_or(true);
-        self.ctx
-            .set_aliasing_threshold(if enabled { None } else { Some(0) });
-    }
-
-    fn push_clip(&mut self, clip: &crate::scene::Clip) {
-        // vello_cpu 的 clip 路径按当前 transform（clip_path_transform）应用；
-        // 我们 push_transform 已设置 ctx transform，故 clip 与节点变换一致复合。
-        let path = clip.to_bezpath();
-        self.ctx.push_clip_path(&path);
-    }
-
-    fn pop_clip(&mut self) {
-        self.ctx.pop_clip();
-    }
-}
-
-/// 预乘 alpha 的分量还原为直通（非预乘）分量：`c = premul_c * 255 / a`（四舍五入）。
-///
-/// vello 的 `Pixmap` 保存的是 **预乘** alpha 像素，而 PNG（以及本 crate 的
-/// [`crate::Pixmap`] RGBA8 约定）使用非预乘 alpha：直接把预乘值写进 PNG 会让所有
-/// alpha<255 的像素（抗锯齿边缘、半透明填充、文字边缘）整体偏暗。
-fn unpremultiply(c: u8, a: u8) -> u8 {
-    if a == 0 {
-        0
-    } else if a == 255 {
-        c
-    } else {
-        (((c as u32 * 255) + (a as u32 / 2)) / a as u32).min(255) as u8
+    fn pop_composite(&mut self, composite: &crate::render::Composite<'_>, _ctx: &DrawCtx) {
+        if composite.mask.is_some() {
+            self.ctx.pop_layer();
+        }
+        if !composite.blend_mode.is_normal() {
+            self.ctx.pop_layer();
+        }
+        if composite.opacity != 1.0 {
+            self.ctx.pop_layer();
+        }
+        if composite.filter.is_some() {
+            self.ctx.pop_layer();
+        }
+        if composite.clip.is_some() {
+            self.ctx.pop_clip();
+        }
     }
 }
 
@@ -1040,172 +1189,6 @@ fn to_peniko_blend(mode: BlendMode) -> vello_cpu::peniko::BlendMode {
     PenikoBlend::new(mix, compose)
 }
 
-/// vello 预乘 Pixmap → 非预乘 RGBA8 字节。
-fn pixmap_to_rgba8(pixmap: &VelloPixmap) -> Vec<u8> {
-    let mut data = Vec::with_capacity(pixmap.data().len() * 4);
-    for p in pixmap.data() {
-        data.extend_from_slice(&[
-            unpremultiply(p.r, p.a),
-            unpremultiply(p.g, p.a),
-            unpremultiply(p.b, p.a),
-            p.a,
-        ]);
-    }
-    data
-}
-
-/// 通道值按 alpha 预乘（`c * a / 255`，四舍五入）。
-fn premul(c: u8, a: u8) -> u8 {
-    ((c as u32 * a as u32 + 127) / 255).min(255) as u8
-}
-
-/// 直通 RGBA8 → vello 预乘 `Pixmap`（图片填充用；`draw_image` 走自己的缩放/blit 路径）。
-fn pixmap_to_premul(pm: &crate::Pixmap) -> VelloPixmap {
-    let mut bytes = Vec::with_capacity(pm.pixels().len());
-    for p in pm.pixels().as_chunks::<4>().0 {
-        let a = p[3];
-        bytes.extend_from_slice(&[premul(p[0], a), premul(p[1], a), premul(p[2], a), a]);
-    }
-    VelloPixmap::from_parts(
-        bytes,
-        pm.width().min(u32::from(u16::MAX)) as u16,
-        pm.height().min(u32::from(u16::MAX)) as u16,
-        // 显式声明预乘 + 可能含透明（上方逐像素 `premul` 过）。
-        PixelMetadata::new(vello_cpu::peniko::ImageAlphaType::AlphaPremultiplied, true),
-    )
-}
-
-/// 按 [`ImageQuality`](crate::scene::ImageQuality) 把 RGBA8 从 `sw×sh` 缩放到 `dw×dh`。
-///
-/// **可分离**滤波：先水平方向到预乘 `f32` 缓冲，再垂直方向回直通 RGBA8。插值在 **预乘**
-/// 空间进行 —— 直通 RGBA 直接插值会让半透明像素与透明像素混合出偏暗的边缘（halo）。
-///
-/// `Nearest` 取最近像素；`Bilinear` 用三角核；`Bicubic` 用 Catmull-Rom（a = -0.5）。缩小时核
-/// 会按比例加宽（`filter_scale`）退化为预滤波 —— 而单纯 2 抽头双线性缩小会产生明显锯齿。
-/// 落在源之外的抽头按边缘像素钳制（edge extend）。
-fn resize_rgba8(
-    src: &[u8],
-    sw: u32,
-    sh: u32,
-    dw: u32,
-    dh: u32,
-    quality: crate::scene::ImageQuality,
-) -> Vec<u8> {
-    if sw == dw && sh == dh {
-        return src.to_vec();
-    }
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
-        return vec![0u8; (dw as usize) * (dh as usize) * 4];
-    }
-    let xs = axis_weights(quality, sw, dw);
-    let ys = axis_weights(quality, sh, dh);
-
-    // 水平：src → 预乘 f32（dw × sh）。
-    let mut tmp = vec![0.0f32; (dw as usize) * (sh as usize) * 4];
-    for y in 0..sh {
-        let row = (y * sw) as usize * 4;
-        for (dx, (first, w)) in xs.iter().enumerate() {
-            let mut acc = [0.0f32; 4];
-            for (i, wi) in w.iter().enumerate() {
-                let sx = (*first + i as i64).clamp(0, i64::from(sw) - 1) as usize;
-                let p = &src[row + sx * 4..row + sx * 4 + 4];
-                let a = f32::from(p[3]) / 255.0;
-                let wf = *wi as f32;
-                acc[0] += wf * f32::from(p[0]) * a;
-                acc[1] += wf * f32::from(p[1]) * a;
-                acc[2] += wf * f32::from(p[2]) * a;
-                acc[3] += wf * f32::from(p[3]);
-            }
-            let o = (y as usize * dw as usize + dx) * 4;
-            tmp[o..o + 4].copy_from_slice(&acc);
-        }
-    }
-
-    // 垂直：预乘 f32 → 直通 RGBA8。
-    let mut out = vec![0u8; (dw as usize) * (dh as usize) * 4];
-    for (dy, (first, w)) in ys.iter().enumerate() {
-        for x in 0..dw as usize {
-            let mut acc = [0.0f32; 4];
-            for (i, wi) in w.iter().enumerate() {
-                let sy = (*first + i as i64).clamp(0, i64::from(sh) - 1) as usize;
-                let o = (sy * dw as usize + x) * 4;
-                let wf = *wi as f32;
-                for c in 0..4 {
-                    acc[c] += wf * tmp[o + c];
-                }
-            }
-            let a = acc[3].round().clamp(0.0, 255.0) as u8;
-            let o = (dy * dw as usize + x) * 4;
-            for c in 0..3 {
-                out[o + c] = unpremultiply(acc[c].round().clamp(0.0, 255.0) as u8, a);
-            }
-            out[o + 3] = a;
-        }
-    }
-    out
-}
-
-/// One axis of a separable resample: for each output index, the source index its taps start at
-/// plus the (normalized) weights.
-fn axis_weights(
-    quality: crate::scene::ImageQuality,
-    src_len: u32,
-    dst_len: u32,
-) -> Vec<(i64, Vec<f64>)> {
-    use crate::scene::ImageQuality;
-    let scale = f64::from(src_len) / f64::from(dst_len);
-    (0..dst_len)
-        .map(|d| {
-            let center = (f64::from(d) + 0.5) * scale - 0.5;
-            // Nearest ignores the scale: take the pixel the centre falls in (same as SVG's
-            // `image-rendering="pixelated"`), so it stays blocky even when shrinking.
-            if quality == ImageQuality::Nearest {
-                return (center.round() as i64, vec![1.0]);
-            }
-            // Widening the kernel while minifying turns it into a prefilter.
-            let filter_scale = scale.max(1.0);
-            let support = if quality == ImageQuality::Bilinear {
-                1.0
-            } else {
-                2.0
-            };
-            let radius = support * filter_scale;
-            let first = (center - radius).ceil() as i64;
-            let last = (center + radius).floor() as i64;
-            let mut w: Vec<f64> = (first..=last)
-                .map(|i| resample_kernel(quality, (i as f64 - center) / filter_scale))
-                .collect();
-            let sum: f64 = w.iter().sum();
-            if sum != 0.0 {
-                for v in &mut w {
-                    *v /= sum;
-                }
-            }
-            (first, w)
-        })
-        .collect()
-}
-
-/// The 1D reconstruction kernel: box (nearest), triangle (bilinear), Catmull-Rom (bicubic).
-fn resample_kernel(quality: crate::scene::ImageQuality, t: f64) -> f64 {
-    use crate::scene::ImageQuality;
-    let x = t.abs();
-    match quality {
-        ImageQuality::Nearest => f64::from(x <= 0.5),
-        ImageQuality::Bilinear => (1.0 - x).max(0.0),
-        // Catmull-Rom with a = -0.5 — the "bicubic" image scalers use.
-        ImageQuality::Bicubic => {
-            if x < 1.0 {
-                1.5 * x * x * x - 2.5 * x * x + 1.0
-            } else if x < 2.0 {
-                -0.5 * x * x * x + 2.5 * x * x - 4.0 * x + 2.0
-            } else {
-                0.0
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1379,6 +1362,7 @@ mod tests {
             ],
         );
         let style = FillStrokeStyle {
+            blend: None,
             fill: Some(grad.into()),
             stroke: None,
         };
@@ -1474,6 +1458,7 @@ mod tests {
         scene.push(Element::rect(
             Rect::new(10.0, 10.0, 70.0, 70.0),
             FillStrokeStyle {
+                blend: None,
                 fill: Some(Fill::Sketch(
                     SketchFill::new(Color::rgb(0xff, 0x00, 0x00)).with_style(style),
                 )),
@@ -1532,6 +1517,7 @@ mod tests {
         scene.push(Element::rect(
             Rect::new(0.0, 0.0, 200.0, 200.0),
             FillStrokeStyle {
+                blend: None,
                 fill: Some(Fill::Sketch(sf)),
                 stroke: None,
             },
@@ -1599,6 +1585,151 @@ mod tests {
         );
         assert!(count_color(&pix, (0x00, 0xff, 0xff), 20) > 0, "圆弧未渲染");
         assert!(count_color(&pix, (0xff, 0x00, 0xff), 20) > 0, "扇形未渲染");
+    }
+
+    /// 逐图元混合（`FillStrokeStyle::blend`）：在背景上混合，且**不影响后续图元**。
+    #[test]
+    fn per_shape_blend_multiplies_then_resets() {
+        use crate::scene::BlendMode;
+        let mut scene = Scene::new(100.0, 50.0).with_background(Color::WHITE);
+        // 底色：蓝
+        scene.push(Element::rect(
+            Rect::new(0.0, 0.0, 50.0, 50.0),
+            FillStrokeStyle::fill(Color::rgb(0, 0, 255)),
+        ));
+        // 混合：红 × 蓝 = 黑（只在左半边）
+        scene.push(Element::rect(
+            Rect::new(0.0, 0.0, 50.0, 50.0),
+            FillStrokeStyle::fill(Color::rgb(255, 0, 0)).with_blend(BlendMode::Multiply),
+        ));
+        // 复位检查：随后的纯白方块不受前一笔混合影响
+        scene.push(Element::rect(
+            Rect::new(50.0, 0.0, 100.0, 50.0),
+            FillStrokeStyle::fill(Color::WHITE),
+        ));
+
+        let mut r = VelloPixmapRenderer::new(100, 50);
+        let pix = r.render_scene_to_pixmap(&scene);
+        let blended = pixel_at(&pix, 25, 25);
+        assert!(
+            blended.0 < 32 && blended.1 < 32 && blended.2 < 32,
+            "multiply 应把红压在蓝上变黑，实际 {blended:?}"
+        );
+        assert_eq!(
+            pixel_at(&pix, 75, 25),
+            (255, 255, 255, 255),
+            "混合模式必须逐笔复位，不能污染后续图元"
+        );
+    }
+
+    /// 图像质量/线程/hinting 缓存等设置不影响绘制语义（默认档位下逐字节一致）。
+    #[test]
+    fn raster_settings_keep_the_picture() {
+        let mut scene = Scene::new(64.0, 64.0).with_background(Color::WHITE);
+        scene.push(Element::circle(
+            Point::new(32.0, 32.0),
+            20.0,
+            FillStrokeStyle::fill(Color::rgb(200, 40, 40)),
+        ));
+        let mut plain = VelloPixmapRenderer::new(64, 64);
+        let a = plain.render_scene_to_pixmap(&scene);
+
+        let mut tuned = VelloPixmapRenderer::new(64, 64)
+            .with_quality(RenderQuality::Speed)
+            .with_threads(0)
+            .with_hint_cache(32);
+        let b = tuned.render_scene_to_pixmap(&scene);
+
+        assert_eq!((a.width(), a.height()), (b.width(), b.height()));
+        assert_eq!(a.pixels(), b.pixels(), "默认质量档位下输出应完全一致");
+    }
+
+    /// 请求 `Quality` 但未开启 `raster-quality` feature 时必须优雅退化（不 panic）。
+    #[test]
+    fn quality_without_the_feature_still_renders() {
+        let mut scene = Scene::new(16.0, 16.0).with_background(Color::WHITE);
+        scene.push(Element::rect(
+            Rect::new(4.0, 4.0, 12.0, 12.0),
+            FillStrokeStyle::fill(Color::BLACK),
+        ));
+        let mut r = VelloPixmapRenderer::new(16, 16).with_quality(RenderQuality::Quality);
+        let pix = r.render_scene_to_pixmap(&scene);
+        assert!(pixel_at(&pix, 8, 8).0 < 32, "应正常绘制（退化为 Speed）");
+    }
+
+    /// 缺陷回归：多行文本必须按行错开。
+    ///
+    /// 字形坐标是**行内**偏移，行间位移只存在于 `TextLine::bounds.min_y()`。曾经渲染端
+    /// 完全忽略它，三行文字叠在同一条基线上（栅格里只剩一条墨迹带），而 SVG 端按
+    /// `<tspan dy>` 正常分行 —— 两端不一致。
+    #[test]
+    fn multiline_text_is_drawn_on_separate_rows() {
+        use crate::text::{TextStyle, layout_text};
+        use crate::text::RichSpan;
+
+        let style = TextStyle::new(Color::BLACK, 20.0, "sans-serif");
+        let spans = vec![RichSpan::new("AAAA\nBBBB\nCCCC", style.clone())];
+        let layout = layout_text(&spans, None);
+        assert_eq!(layout.lines.len(), 3, "前提：换行应产生 3 行");
+
+        let mut scene = Scene::new(200.0, 120.0).with_background(Color::WHITE);
+        scene.push(Element::Text {
+            spans,
+            position: Point::new(10.0, 40.0),
+            style,
+            layout: Some(layout),
+        });
+
+        let mut r = VelloPixmapRenderer::new(200, 120);
+        let pix = r.render_scene_to_pixmap(&scene);
+
+        // 逐行统计墨迹，按「连续的非空行」聚成带；三行文字应产生三条带。
+        let mut bands = 0;
+        let mut in_band = false;
+        for y in 0..pix.height() {
+            let dark = (0..pix.width())
+                .filter(|&x| pixel_at(&pix, x, y).0 < 128)
+                .count();
+            let ink = dark > 0;
+            if ink && !in_band {
+                bands += 1;
+            }
+            in_band = ink;
+        }
+        assert_eq!(bands, 3, "三行文字应产生三条独立墨迹带，实际 {bands} 条");
+    }
+
+    /// 构造尺寸为 0 时回退到场景尺寸（与 `SvgRenderer::new(0.0, 0.0)` 同约定）。
+    #[test]
+    fn zero_sized_renderer_falls_back_to_the_scene_size() {
+        let scene = Scene::new(64.0, 32.0).with_background(Color::WHITE);
+        let mut r = VelloPixmapRenderer::new(0, 0);
+        let pix = r.render_scene_to_pixmap(&scene);
+        assert_eq!((pix.width(), pix.height()), (64, 32));
+    }
+
+    /// `resize` 复用同一 renderer：输出尺寸随之改变，且内容按新尺寸重排（不缩放）。
+    #[test]
+    fn resize_changes_the_output_size() {
+        use crate::text::{RichSpan, TextStyle, layout_text};
+
+        let mut scene = Scene::new(60.0, 40.0).with_background(Color::WHITE);
+        let style = TextStyle::new(Color::BLACK, 12.0, "sans-serif");
+        let spans = vec![RichSpan::new("resize", style.clone())];
+        scene.push(Element::Text {
+            spans: spans.clone(),
+            position: Point::new(4.0, 20.0),
+            style: style.clone(),
+            layout: Some(layout_text(&spans, None)),
+        });
+
+        let mut r = VelloPixmapRenderer::new(60, 40);
+        let a = r.render_scene_to_pixmap(&scene);
+        assert_eq!((a.width(), a.height()), (60, 40));
+
+        r.resize(120, 90);
+        let b = r.render_scene_to_pixmap(&scene);
+        assert_eq!((b.width(), b.height()), (120, 90));
     }
 
     /// 虚线描边：实线与虚线在同一路径上，虚线段数量少于实线（分段断裂）。

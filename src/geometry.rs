@@ -254,7 +254,25 @@ impl Transform {
         Self::new(c, s, -s, c, 0.0, 0.0)
     }
 
-    /// Compose: apply `self` first, then `rhs` (equivalent to `rhs * self`).
+    /// Compose with `rhs`: the result applies **`rhs` first, then `self`** (matrix product
+    /// `self · rhs`, i.e. `rhs` is the inner / child transform).
+    ///
+    /// This is exactly the ordering of Canvas 2D's state methods: `ctx.rotate(a); ctx.translate(x,
+    /// y)` equals `rotate(a).then(&translate(x, y))` — the *later* call becomes the inner
+    /// transform, so the translation moves along the rotated axis.
+    ///
+    /// Note the asymmetry with [`crate::scene::ColorMatrix::then`], which composes the other
+    /// way round (its argument is applied **after** `self`) because it accumulates down the
+    /// tree. They are deliberately not interchangeable.
+    ///
+    /// ```
+    /// use lievisual::{Point, Transform};
+    /// // Canvas order: translate moves along the rotated axis.
+    /// let t = Transform::rotate(std::f64::consts::FRAC_PI_2).then(&Transform::translate(10.0, 0.0));
+    /// let p = t.apply_point(Point::new(0.0, 0.0));
+    /// assert!(p.x.abs() < 1e-9 && (p.y - 10.0).abs() < 1e-9, "got {p:?}");
+    /// ```
+    #[must_use]
     pub fn then(&self, rhs: &Transform) -> Transform {
         let m = self.to_kurbo() * rhs.to_kurbo();
         Self::from_kurbo(m)

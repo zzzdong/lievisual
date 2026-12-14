@@ -468,13 +468,15 @@ impl Layer {
     }
 }
 
-/// The **subtree attributes** shared by a [`SceneNode`] and a [`Layer`], expressed as one
-/// compositing scope.
+/// The **subtree attributes** shared by a [`SceneNode`] and a [`Layer`], described as one value.
 ///
-/// A [`Layer`] is essentially a *named root group*, so both push exactly the same kind of scope
-/// onto a backend's state stack — `transform → clip → filter → opacity → blend → mask → name`.
-/// Sharing one description keeps the two render paths in sync: see
-/// [`crate::render::Renderer::push_scope`].
+/// A [`Layer`] is essentially a *named root group*, so both are described the same way. The
+/// traversal splits this value by nature rather than pushing it as a state stack:
+///
+/// - `transform` / `color_matrix` / `antialias` are folded into [`crate::render::DrawCtx`]
+///   (per-draw state, passed to every `draw_*` call);
+/// - the rest becomes a [`crate::render::Composite`] via [`NodeScope::composite`] and is applied
+///   with one `push_composite` / `pop_composite` pair.
 #[derive(Debug, Clone, Copy)]
 pub struct NodeScope<'a> {
     /// Transform applied to the whole subtree.
@@ -510,6 +512,22 @@ impl NodeScope<'_> {
             && self.color_matrix.is_none()
             && self.antialias.is_none()
             && self.name.is_none()
+    }
+
+    /// 只保留**合成**部分，供后端使用（见 [`crate::render::Composite`]）。
+    ///
+    /// `transform` / `color_matrix` / `antialias` 是逐笔绘制的状态，遍历时已经折进
+    /// [`crate::render::DrawCtx`]，因此这里不带它们——后端不需要在两者之间再做取舍。
+    #[must_use]
+    pub fn composite(&self) -> crate::render::Composite<'_> {
+        crate::render::Composite {
+            clip: self.clip,
+            opacity: self.opacity,
+            blend_mode: self.blend_mode,
+            mask: self.mask,
+            filter: self.filter,
+            name: self.name,
+        }
     }
 }
 
@@ -612,6 +630,10 @@ pub struct SceneNode {
     /// gives crisp, hard edges (1px grid lines, pixel-aligned chrome): SVG emits
     /// `shape-rendering="crispEdges"` on each shape, vello sets an aliasing threshold of 0.
     /// Text is not affected (SVG has a separate `text-rendering` property).
+    ///
+    /// **栅格端的粒度限制**：`vello_cpu` 的别名阈值是 context 级设置（无状态的 0.6 之后
+    /// 改为 `RenderSettings::aliasing_threshold`），因此光栅后端无法逐节点切换，只能按整帧
+    /// 取值（规则：所有可见叶子都显式 `Some(false)` 时才整帧关闭）。SVG 端不受限。
     pub antialias: Option<bool>,
 }
 
@@ -876,35 +898,47 @@ impl Clip {
     /// Convert to a kurbo Bézier path (for path-consuming backends such as vello).
     #[must_use]
     pub fn to_bezpath(&self) -> BezPath {
+        let mut path = BezPath::new();
+        self.to_bezpath_into(&mut path);
+        path
+    }
+
+    /// 与 [`Clip::to_bezpath`] 相同，但写入调用方提供的缓冲区。
+    ///
+    /// 栅格后端每个复合作用域都要一次 clip 路径：复用一块 scratch 缓冲可以把"每次分配一个
+    /// `BezPath`"降为零分配（路径内容会被清空后重填，`Clip::Path` 情形是唯一的复制）。
+    pub fn to_bezpath_into(&self, out: &mut BezPath) {
         use kurbo::Shape;
+        out.truncate(0);
         match self {
             Clip::Rect(rect) => {
-                let mut p = BezPath::new();
-                p.move_to((rect.min_x(), rect.min_y()));
-                p.line_to((rect.max_x(), rect.min_y()));
-                p.line_to((rect.max_x(), rect.max_y()));
-                p.line_to((rect.min_x(), rect.max_y()));
-                p.close_path();
-                p
+                out.move_to((rect.min_x(), rect.min_y()));
+                out.line_to((rect.max_x(), rect.min_y()));
+                out.line_to((rect.max_x(), rect.max_y()));
+                out.line_to((rect.min_x(), rect.max_y()));
+                out.close_path();
             }
-            Clip::RoundedRect { rect, radius } => kurbo::RoundedRect::new(
-                rect.min_x(),
-                rect.min_y(),
-                rect.max_x(),
-                rect.max_y(),
-                *radius,
-            )
-            .to_path(0.1),
-            Clip::Circle { center, radius } => {
-                kurbo::Circle::new((center.x, center.y), *radius).to_path(0.1)
-            }
+            Clip::RoundedRect { rect, radius } => out.extend(
+                kurbo::RoundedRect::new(
+                    rect.min_x(),
+                    rect.min_y(),
+                    rect.max_x(),
+                    rect.max_y(),
+                    *radius,
+                )
+                .to_path(0.1),
+            ),
+            Clip::Circle { center, radius } => out.extend(
+                kurbo::Circle::new((center.x, center.y), *radius).to_path(0.1),
+            ),
             Clip::Ellipse {
                 center,
                 radii,
                 rotation,
-            } => kurbo::Ellipse::new((center.x, center.y), (radii.x, radii.y), *rotation)
-                .to_path(0.1),
-            Clip::Path(path) => path.clone(),
+            } => out.extend(
+                kurbo::Ellipse::new((center.x, center.y), (radii.x, radii.y), *rotation).to_path(0.1),
+            ),
+            Clip::Path(path) => out.extend(path),
         }
     }
 }
@@ -991,11 +1025,28 @@ impl Filter {
     }
 }
 
-/// Fill + stroke style.
+/// Fill + stroke style, plus an optional **per-shape** blend mode.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FillStrokeStyle {
     pub fill: Option<Fill>,
     pub stroke: Option<Stroke>,
+    /// 逐图元混合模式：该图元（填充与描边）与**当前背景**合成时使用的模式。
+    ///
+    /// 与节点级的 `SceneNode::blend_mode` 不同：节点级是**隔离合成**（整棵子树的合成结果
+    /// 一次性混合，对应 SVG 的 `<g style="mix-blend-mode">`），这里是**逐笔混合** —— 每个
+    /// 图元各自与背景合成，对应同一 CSS 属性作用在单个元素上。
+    ///
+    /// 后端映射：
+    /// - SVG：把该图元包进 `<g style="mix-blend-mode:…">`；
+    /// - 栅格：绘制前设置画笔混合模式，画完复位（`vello_cpu` 0.6 起该值随 `Paint` 传入）。
+    ///
+    /// 语义边界（两处需要留意）：
+    /// - 描边居中压在填充边缘上，逐笔混合会把描边**再**混合到已混合的填充上；若想"整块图形
+    ///   先合成再混合"，用节点级 `blend_mode`。
+    /// - Porter-Duff 算子（`BlendMode::is_porter_duff`）只支持栅格端；SVG 端退化为 `Normal`。
+    ///
+    /// `None`（默认）表示不混合，与旧行为逐字节一致。
+    pub blend: Option<BlendMode>,
 }
 
 impl FillStrokeStyle {
@@ -1005,6 +1056,7 @@ impl FillStrokeStyle {
         Self {
             fill: Some(Fill::Solid(color)),
             stroke: None,
+            blend: None,
         }
     }
 
@@ -1014,6 +1066,7 @@ impl FillStrokeStyle {
         Self {
             fill: Some(gradient.into()),
             stroke: None,
+            blend: None,
         }
     }
 
@@ -1027,7 +1080,21 @@ impl FillStrokeStyle {
                 width,
                 ..Default::default()
             }),
+            blend: None,
         }
+    }
+
+    /// 设置逐图元混合模式（见 [`FillStrokeStyle::blend`]）。
+    #[must_use]
+    pub fn with_blend(mut self, mode: BlendMode) -> Self {
+        self.blend = Some(mode);
+        self
+    }
+
+    /// 该图元实际使用的混合模式（`None` / `Normal` 都视为不混合）。
+    #[must_use]
+    pub fn effective_blend(&self) -> Option<BlendMode> {
+        self.blend.filter(|m| !m.is_normal())
     }
 }
 
@@ -1995,6 +2062,12 @@ pub enum Element {
     ///
     /// Plain text content (SVG backend) is derived by concatenating `spans`, keeping all backends
     /// consistent.
+    ///
+    /// **`spans` 与 `layout` 必须描述同一份内容**：栅格后端按 `layout` 绘字形，SVG 端按
+    /// `spans` 拼文本。直接用构造器（[`Element::text`] / [`Element::rich_text`]）时两者天然
+    /// 一致；如果构造后改写了 `spans` / `style`，**必须**调用
+    /// [`Element::refresh_layout`] 重新排版，否则两端的输出会静默分叉（一个用旧排版，一个用
+    /// 新文本）。
     Text {
         spans: Vec<RichSpan>,
         position: Point,
@@ -2161,10 +2234,62 @@ impl Element {
             opacity: 1.0,
         }
     }
+
+    /// 重新排版文本元素，保持 `spans` 与 `layout` 一致。
+    ///
+    /// 返回 `true` 表示这是文本元素并已重新排版；非文本元素原样返回 `false`。
+    ///
+    /// 消解"两个真值源"：栅格端按 `layout` 画字形，SVG 端按 `spans` 拼文本。构造器
+    /// （[`Element::text`] / [`Element::rich_text`]）已经排好版，但字段是公开的——如果构造
+    /// 之后改写了 `spans` 或块级 `style`（字号 / 换行宽度 / 对齐），必须调本方法，否则两端
+    /// 静默分叉。空内容（空 span / 空串）会把 `layout` 置回 `None`。
+    ///
+    /// ```
+    /// use lievisual::{Color, Element, Point, Rect, TextStyle};
+    /// use lievisual::scene::FillStrokeStyle;
+    ///
+    /// let mut el = Element::text("hi", Point::new(0.0, 10.0), TextStyle::new(Color::BLACK, 12.0, "sans-serif"));
+    /// if let Element::Text { spans, .. } = &mut el {
+    ///     spans[0].text = "hello".to_string();
+    /// }
+    /// assert!(el.refresh_layout());
+    ///
+    /// // 非文本图元原样返回 false。
+    /// let mut rect = Element::rect(Rect::new(0.0, 0.0, 1.0, 1.0), FillStrokeStyle::default());
+    /// assert!(!rect.refresh_layout());
+    /// ```
+    pub fn refresh_layout(&mut self) -> bool {
+        match self {
+            Element::Text {
+                spans,
+                style,
+                layout,
+                ..
+            } => {
+                *layout = prelayout(spans, style.max_width);
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    /// `to_bezpath_into` 必须清空调用方缓冲区（否则拼接得到脏路径），结果与 `to_bezpath` 一致。
+    #[test]
+    fn clip_to_bezpath_into_reuses_the_buffer() {
+        let mut buf = BezPath::new();
+        let rect = Clip::rect(Rect::new(0.0, 0.0, 10.0, 10.0));
+        rect.to_bezpath_into(&mut buf);
+        assert_eq!(buf, rect.to_bezpath());
+
+        // 复用同一缓冲区写另一个 clip：不能残留第一个的顶点
+        let circle = Clip::circle(Point::new(5.0, 5.0), 2.0);
+        circle.to_bezpath_into(&mut buf);
+        assert_eq!(buf, circle.to_bezpath(), "复用缓冲必须清空旧内容");
+    }
+
     use super::*;
 
     /// Build a rectangle node with a distinguishable x coordinate and a specified z_index

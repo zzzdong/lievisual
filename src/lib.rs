@@ -32,9 +32,16 @@
 //!   [`text::TextLayout`]. Raster backends draw glyphs precisely via layout, while the SVG backend
 //!   falls back to `<text>`.
 //!
-//! ## Backend support (all rendering backends enabled by default, no feature gate)
+//! ## Backend contract (stateless)
+//! - [`render::Renderer`] carries **no drawing state**: every draw call receives a
+//!   [`render::DrawCtx`] holding the already-composed transform / colour matrix / anti-aliasing,
+//!   and compositing scopes are a single pair of
+//!   [`render::Renderer::push_composite`] / [`render::Renderer::pop_composite`] calls. The
+//!   default traversal (sorting, `visible`, `Group` recursion, layers, attribute composition)
+//!   lives in the trait, so a backend never keeps a stack of its own and can never "forget" to
+//!   set or restore state.
 //! - [`render::SvgRenderer`]: emits a vector SVG string, with scene metadata (`title` /
-//!   `description` / `scale`).
+//!   `description` / `scale`); each shape carries its accumulated `transform` attribute.
 //! - [`render::VelloPixmapRenderer`]: vello_cpu rasterization → PNG bytes.
 //!
 //! ## Geometry and coordinates

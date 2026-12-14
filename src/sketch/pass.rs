@@ -206,6 +206,7 @@ fn fill_element(el: &Element, opts: &SketchOptions) -> Option<Element> {
         Element::GradientPath { path, .. } => Some(Element::Path {
             path: path.clone(),
             style: FillStrokeStyle {
+                blend: original_blend(el),
                 fill: Some(Fill::Sketch(sf)),
                 stroke: None,
             },
@@ -245,11 +246,20 @@ fn outline_element(
     Some(Element::Path {
         path,
         style: FillStrokeStyle {
+            blend: original_blend(el),
             fill: if fill_taken { None } else { original_fill(el) },
             stroke: Some(stroke),
         },
         closed: false,
     })
+}
+
+/// The element's per-shape blend mode, for carrying over onto the generated shapes.
+///
+/// 手绘 pass 把一个图元拆成"排线填充 + 抖动轮廓"两个图元：原图元的逐图元混合
+/// （`FillStrokeStyle::blend`）必须同时交给两者，否则涂鸦模式下混合会凭空消失。
+fn original_blend(el: &Element) -> Option<crate::scene::BlendMode> {
+    style_of(el).and_then(|s| s.blend)
 }
 
 /// The element's current fill, for carrying over onto the outline path.
@@ -429,6 +439,7 @@ mod tests {
         Element::rect(
             Rect::new(0.0, 0.0, 100.0, 50.0),
             FillStrokeStyle {
+                blend: None,
                 fill: Some(Fill::Solid(Color::rgb(0x33, 0x66, 0x99))),
                 stroke: Some(Stroke::new(Color::BLACK, 2.0)),
             },
@@ -710,6 +721,7 @@ mod tests {
             SceneNode::new(Element::rect(
                 Rect::new(0.0, 0.0, 10.0, 10.0),
                 FillStrokeStyle {
+                    blend: None,
                     fill: Some(Fill::Solid(Color::BLACK)),
                     stroke: Some(Stroke::new(Color::BLACK, 1.0)),
                 },
@@ -742,6 +754,7 @@ mod tests {
                 SceneNode::new(Element::rect(
                     Rect::new(10.0, 10.0, 110.0, 60.0),
                     FillStrokeStyle {
+                        blend: None,
                         fill: Some(Fill::Solid(Color::rgb(0xee, 0xee, 0xff))),
                         stroke: Some(Stroke::new(Color::BLACK, 1.5)),
                     },
@@ -817,12 +830,49 @@ mod tests {
         );
     }
 
+    /// 手绘 pass 会把一个图元拆成"排线填充 + 抖动轮廓"，逐图元混合必须两者都带上。
+    #[test]
+    fn per_shape_blend_survives_the_pass() {
+        use crate::scene::BlendMode;
+
+        let mut scene = scene_with(vec![SceneNode::new(Element::rect(
+            Rect::new(0.0, 0.0, 100.0, 50.0),
+            FillStrokeStyle {
+                blend: Some(BlendMode::Multiply),
+                fill: Some(Fill::Solid(Color::rgb(0x33, 0x66, 0x99))),
+                stroke: Some(Stroke::new(Color::BLACK, 2.0)),
+            },
+        ))]);
+        roughen_scene(
+            &mut scene,
+            &SketchOptions {
+                fill: Some(SketchFillStyle::Hachure),
+                ..Default::default()
+            },
+        );
+
+        let mut seen = 0;
+        scene.visit_nodes(&mut |node| {
+            let Some(style) = node.element().and_then(style_of) else {
+                return;
+            };
+            seen += 1;
+            assert_eq!(
+                style.blend,
+                Some(BlendMode::Multiply),
+                "拆分出的每个图元都应保留逐图元混合"
+            );
+        });
+        assert!(seen >= 2, "应拆成填充 + 轮廓两个图元，实际 {seen}");
+    }
+
     /// roughen_scene_fit：抖动溢出后被重新贴合，且二次调用是幂等的（尺寸不再变化）。
     #[test]
     fn refit_is_idempotent() {
         let mut scene = scene_with(vec![SceneNode::new(Element::rect(
             Rect::new(0.0, 0.0, 100.0, 50.0),
             FillStrokeStyle {
+                blend: None,
                 fill: Some(Fill::Solid(Color::BLACK)),
                 stroke: Some(Stroke::new(Color::BLACK, 3.0)),
             },
@@ -889,6 +939,7 @@ mod tests {
         let el = Element::rect(
             Rect::new(0.0, 0.0, 10.0, 10.0),
             FillStrokeStyle {
+                blend: None,
                 fill: Some(Fill::Sketch(sf)),
                 stroke: Some(Stroke::new(Color::BLACK, 1.0)),
             },

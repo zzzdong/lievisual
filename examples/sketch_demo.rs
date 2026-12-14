@@ -38,6 +38,7 @@ fn grid_color() -> Color {
 
 fn node_style(fill: Color) -> FillStrokeStyle {
     FillStrokeStyle {
+        blend: None,
         fill: Some(fill.into()),
         stroke: Some(Stroke::new(ink(), 1.5)),
     }

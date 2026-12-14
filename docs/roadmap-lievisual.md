@@ -254,3 +254,20 @@
 5. **P2 / P3** 按下游实际需求驱动，避免为"对齐 Skia"而过度设计。
    （P2 已完成：**每角圆角** ✅、**抗锯齿开关** ✅、**图片进阶** ✅、**路径运算族** ✅ —— 见 §2 P2 的
    状态说明；剩余项（描边对齐 / 文本进阶 / 色彩空间）的阻塞点也已列在那里。）
+
+---
+
+## 5. 由 vello 无状态 API（#2144 / #2121）对照得到的待补项 —— 已落地（并入未发布的 0.4.0）
+
+上游把 `vello_cpu` 的绘制状态改成参数（详见 `docs/vello-stateless-migration.md`）。对照后有三项
+**与本库 API 版本无关**的能力缺口，均已实现（并入未发布的 0.4.0）：
+
+1. **栅格后端设置透传** ✅ `VelloPixmapRenderer::with_threads(n)` / `with_quality(RenderQuality)` /
+   `with_hint_cache(n)`，配套 cargo feature `multithreading` / `raster-quality`。
+   *仍缺*：`Resources` 的 atlas 内存上限（上游 `MemorySettings` 尚未发布，等 vello_cpu 新版本跟进）、
+   `Level`（SIMD 档位）——后者会把 vello 类型泄进公开 API，等有需求再包一层自有的枚举。
+2. **逐图元混合（per-shape blend）** ✅ `FillStrokeStyle::blend` + `with_blend()`：
+   SVG 端包一层 `<g style="mix-blend-mode">`，栅格端逐笔设置并在绘制后复位。语义边界（描边压在
+   填充上的顺序、Porter-Duff 仅栅格）写进了字段文档。
+3. **clip 的零拷贝路径** ✅ `Clip::to_bezpath_into(&mut BezPath)` + 栅格端 `clip_scratch` 复用缓冲；
+   `Clip::to_bezpath()` 保留为便捷包装。

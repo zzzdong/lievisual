@@ -1,4 +1,4 @@
-//! Hand-drawn ("sketch") rendering — an **opt-in** post-pass over a [`Scene`].
+//! Hand-drawn ("sketch") rendering — an **opt-in** post-pass over a [`crate::scene::Scene`].
 //!
 //! Nothing here runs unless you call one of the `roughen_*` functions: scenes built and rendered
 //! the normal way are byte-for-byte unaffected (no new element variant is produced, no backend
@@ -72,8 +72,8 @@ pub use crate::scene::{Fill, SketchFill, SketchFillStyle};
 
 /// Which element kinds may be sketched.
 ///
-/// Deliberately excludes [`Element::Text`] (a hand-drawn font is an asset decision for the
-/// caller's `register_font`, not something this module should invent) and [`Element::Image`]
+/// Deliberately excludes [`crate::scene::Element::Text`] (a hand-drawn font is an asset decision for the
+/// caller's `register_font`, not something this module should invent) and [`crate::scene::Element::Image`]
 /// (jittering a bitmap's frame would misrepresent the image; add a `Rect` next to it and sketch
 /// that instead).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -391,6 +391,7 @@ mod tests {
             s.push(Element::rect(
                 Rect::new(10.0, 10.0, 100.0, 60.0),
                 FillStrokeStyle {
+                    blend: None,
                     fill: Some(Fill::Solid(Color::rgb(0xee, 0xee, 0xff))),
                     stroke: Some(crate::scene::Stroke::new(Color::BLACK, 1.5)),
                 },

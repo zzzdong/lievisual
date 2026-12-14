@@ -22,8 +22,8 @@ pub struct Glyph {
 /// The smallest unit of text rendering. A Run is self-contained: `text` is a local slice
 /// relative to the original `full_text`, and `glyphs[].cluster` is normalized to a local
 /// offset relative to `text`, so it can be drawn independently of the owning Line and the
-/// original string. The font is embedded as a self-contained `Vec<u8>` (`Arc`-shared, so
-/// the whole font file is not copied per run).
+/// original string. The font is embedded as a zero-copy [`parley::fontique::Blob`] (an
+/// internally `Arc`-shared handle), so the whole font file is never copied per run.
 ///
 /// Extended attributes (`url` / `decoration` / `background_color` / `baseline_shift`) are
 /// mapped by lievisual from each [`RichSpan`]'s style ([`TextStyle`]) onto the run according
@@ -33,8 +33,12 @@ pub struct TextRun {
     /// The run's text content (self-contained, a local slice relative to the original
     /// full_text).
     pub text: String,
-    /// Raw font bytes (parsed from parley's FontData blob; self-contained, `Arc`-shared).
-    pub font_data: Arc<Vec<u8>>,
+    /// 字体字节：parley 的 `Blob<u8>`（内部就是 `Arc`，克隆只增加引用计数）。
+    ///
+    /// 之前是 `Arc<Vec<u8>>`：渲染端需要 `to_vec()` 一份才能交给 vello，每个 run、
+    /// 每一帧都会复制整份字体文件（中文字体 10–20 MB）。`Blob` 与 peniko 共用同一个
+    /// 资源句柄，克隆零拷贝。取字节用 [`parley::fontique::Blob::data`]（或 `&*blob`）。
+    pub font_data: parley::fontique::Blob<u8>,
     /// Index of the font within the font-collection file (ttc / otc). Always 0 for a
     /// single-font file.
     ///

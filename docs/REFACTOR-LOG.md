@@ -5,6 +5,153 @@
 
 ---
 
+## 会话 6（2026-12-14）：补齐 roadmap §5（栅格设置 / 逐图元混合 / clip 零拷贝）
+
+### 背景
+
+会话 5 只做了"对照 vello 无状态 API 的预案"，把三项能力缺口记进 roadmap §5。本次把三项实现。
+
+### 变更点
+
+| 文件 | 变更 |
+|------|------|
+| `src/scene.rs` | `FillStrokeStyle` 新增 `blend: Option<BlendMode>` + `with_blend()` / `effective_blend()`；`Clip::to_bezpath_into(&mut BezPath)`（`to_bezpath()` 改为其包装） |
+| `src/render/svg.rs` | 逐图元混合：`begin_blend` / `end_blend` 把该图元包进 `<g style="mix-blend-mode:…">`（Porter-Duff 退化不包裹） |
+| `src/render/vello_pixmap.rs` | 逐笔 `set_blend_mode` + 绘制后复位；`RenderQuality` 枚举与 `with_threads` / `with_quality` / `with_hint_cache`；`render_with(RasterizerSettings)`；`clip_scratch` 复用缓冲；`flush()`（multithreading 模式必需） |
+| `Cargo.toml` | features `multithreading`（`vello_cpu/multithreading`）、`raster-quality`（`vello_cpu/f32_pipeline`）；版本号未单独提升（并入未发布的 0.4.0） |
+| `docs/*` | roadmap §5 标记完成、api-overview / design / README 补新入口、迁移文档标注状态 |
+
+### 设计取舍
+
+- **逐图元混合 vs 节点级混合**：节点级是隔离合成（子树先合成再混，对应 `<g style="mix-blend-mode">`）；
+  逐图元是每笔与背景混合（`FillStrokeStyle::blend`）。两者语义边界写进字段文档：描边居中压在填充上
+  会被混两次；要"整块图形先合成再混"应使用节点级属性。
+- **vello 类型不外泄**：`with_threads(u16)` / `with_quality(RenderQuality)` / `with_hint_cache(usize)`
+  都是自有的中性类型；`RenderMode` / `Level` 不进入公开 API。`Level`（SIMD 档位）暂不暴露，
+  等有需求再包一层自有枚举。
+- **`Quality` 缺 feature 时优雅退化**：`cfg!(feature = "raster-quality")` 判断，未开启则走
+  `OptimizeSpeed` 而不是 panic。
+- **`with_hint_cache` 会重建 `Resources`**：文档要求首次渲染前调用（构建器链式用法天然满足）。
+- **clip 缓冲复用带来的额外收获**：`to_bezpath_into` 顺带暴露给下游（复用缓冲），`to_bezpath`
+  保持原签名，不破坏现有调用。
+
+### 验证
+
+- `cargo test`：310 单测 + 8 doctest 全绿（默认 feature）；`--features multithreading,raster-quality`
+  亦全绿（此前 `multithreading` 下会因缺 `flush()` panic，已修）。
+- 新增回归：栅格端"混合后复位、不污染后续图元"、SVG 端"只包裹该图元且 `<g>` 配平 / Porter-Duff
+  退化"、设置项默认档位逐字节不变、`Quality` 缺 feature 可渲染、`to_bezpath_into` 复用缓冲清空旧内容、
+  手绘 pass 拆分图元后保留逐图元混合。
+- `clippy --all-targets`（两种 feature 组合）与 `cargo doc` 零告警。
+- 注意：`--all-features` 需要 `extra-image-codecs` 的 `image`/`color_quant` 依赖，离线环境未缓存，
+  该组合未在此验证。
+
+### 环境注记
+
+验证过程中 `/` 分区写满（target 6.1G），`cargo clean` 后重新构建完成验证；`rm` 被编辑器
+shim 成"移入回收站"，磁盘满时无法删除文件，需用 `cargo clean` 之类的方式释放空间。
+
+---
+
+## 会话 5（2026-12-14）：后端契约改为无状态（并入未发布的 0.4.0）
+
+### 背景
+
+vello 正在把 `vello_cpu` / `vello` 的 API 改成无状态（[PR #2121](https://github.com/linebender/vello/pull/2121)：paint /
+transform / stroke 作为每次 `fill/stroke_path` 的参数，而不是 context 上的 setter），
+理由是「隐式全局状态让每个调用方都不得不防御性地重述所有状态，且漏设置/漏恢复会静默出错」。
+lievisual 的 `Renderer` 正是同一模型（9 对 `push_*/pop_*` + 后端镜像栈），因此按同一方向改造。
+
+### 变更点
+
+| 文件 | 变更 |
+|------|------|
+| `src/render/mod.rs` | 新增 `DrawCtx`（transform / color_matrix / antialias，`Copy`，提供 `with_node` / `affine` / `paint_color`）与 `Composite`（clip / opacity / blend / mask / filter / name + `is_identity`）；trait 改为「绘制调用带 ctx」+ 唯一一对 `push_composite` / `pop_composite`；遍历改名为 `render_scene_with_ctx` / `render_content`（其余 `*_with_ctx` 化） |
+| `src/scene.rs` | `NodeScope::composite()`：IR 侧作用域 → 后端侧 `Composite`；文档说明为何不再压栈 |
+| `src/render/svg.rs` | 变换改为逐图元 `transform="matrix(…)"` 属性（下标 `<g transform>` 消失）；clipPath / mask / sweep 楔形组各自带同一份变换；删除 `color_matrices` / `antialias_stack` 字段；`<g>` 只由 `push_composite` 产生 |
+| `src/render/vello_pixmap.rs` | `set_ctx` 每次绘制前把 `ctx` 重新声明到（仍有状态的）vello_cpu 上；删除 `transform_stack` / `color_matrices` / `antialias_stack`；抽出 `begin_frame` / `canvas_request`；`render_frame` 把 base 变换作为 `DrawCtx` 传入遍历 |
+| `src/lib.rs`、`docs/*` | 契约说明、模块表、CHANGELOG 同步 |
+
+### 设计取舍
+
+- **只值化「每绘制状态」**：paint / transform / 颜色矩阵 / 抗锯齿进 `DrawCtx`；
+  **合成作用域**（clip / filter / opacity / blend / mask）本质仍是 begin/end（vello 也保留
+  `push_layer`），因此收敛为**一对** `push_composite` / `pop_composite`，而不是硬塞进参数。
+- `Composite` 与 `NodeScope` 的分工写进类型：`NodeScope` 是 IR 的完整节点属性，`composite()`
+  去掉已折进 `DrawCtx` 的三项——两边不会再对「这是局部还是累积」产生歧义。
+- `pop_composite` 接收同一份 `Composite`（像旧的 `pop_scope`），后端不需要自己记「弹几次」。
+- SVG 端不再用 `<g transform>` 包裹：变换是图元的属性，output 更平，且不可能出现
+  「包裹组的变换与元素自身的变换不一致」。
+
+### 验证
+
+- `cargo test`：304 单测 + 8 doctest 全绿。新增契约回归：
+  `draw_ctx_composes_transform_child_first`、`node_transform_is_emitted_on_the_element`、
+  `composite_scopes_are_balanced`、`text_transform_merges_rotation_with_node_transform`。
+- 既有跨后端锁依旧通过：`region_equal_to_the_full_canvas_is_bit_identical`、
+  `gradient_stays_in_user_space_under_node_transform`、`region_respects_clip_and_opacity`、
+  多行文本分带、图片 object-fit/平铺、sketch 排线裁剪等 → 改造没有改变渲染结果。
+- `cargo clippy --all-targets` 零告警；`cargo doc --no-deps` 零告警；`cargo run --example demo`
+  正常输出 demo.svg / demo.png。
+
+### 待跟进（0.6 方向）
+
+- 升到无状态版 `vello_cpu` 后，删掉 `set_ctx` 的「重新声明」（变换 / 别名直接作为参数传）。
+- 别名阈值届时只有 context 级：`SceneNode::antialias` 在栅格端需要降级为「整场景一个值」或忽略
+  （SVG 端仍可逐 shape `shape-rendering`）。
+- mask 若上游改成显式化，可去掉 `build_mask` 的整幅位图。
+
+---
+
+## 会话 4（2026-12-14）：全项目审查后的缺陷修复与硬化（目标版本 0.4.0，未发布）
+
+### 背景
+
+对全部源码 + 设计文档做了一次架构/实现审查（289 测试、clippy 干净），发现两类问题：
+**静默的跨后端不一致**（多行文本、fit 与图层变换的复合顺序、`font_index`）与**架构上会
+静默降级的地方**（`Renderer` 作用域方法的空默认实现、双真值源、双套锚点实现）。
+参考 `../weaveui/src/{scene,render,text}`（把早期 lievisual 源码集成后改造的版本）落地。
+
+### 变更点
+
+| 文件 | 变更 |
+|------|------|
+| `src/render/vello_pixmap.rs` | `draw_text` 逐行叠加 `TextLine::bounds.min_y()`；字体按 blob id 缓存 `peniko::FontData`（不再每帧 `to_vec` 整份字体）；`FontData::new(.., run.font_index)`；新增 `resize()` 与 0 尺寸回退到场景尺寸 |
+| `src/render/raster.rs` | **新增**：纯像素搬运（预乘转换、vello 位图 ↔ RGBA8、可分离重采样）+ 单测 |
+| `src/render/mod.rs` | `draw_image` / `push_*` / `pop_*`（除 name）改为**必需方法**，无默认实现 |
+| `src/render/svg.rs` | 位图 → `data:` URI 缓存；`escape_text` 剔除 XML 1.0 非法控制字符 |
+| `src/text/layout.rs` | `TextRun::font_data`: `Arc<Vec<u8>>` → `parley::fontique::Blob<u8>` |
+| `src/text/engine.rs` | 删除 `FONT_BYTE_CACHE`（Blob 自带共享）；`compute_text_offset` 委托 `TextBaseline::anchor_offset` |
+| `src/fit.rs` | 图层变换与 fit 的复合顺序修正为 `fit.then(&t)` |
+| `src/geometry.rs` | `Transform::then` 文档修正（实际是 rhs 先、self 后）+ doctest |
+| `src/pixmap.rs` | 新增 `try_to_png()`；`to_png()` 变成它的 `expect` 包装 |
+| `src/scene.rs` | 新增 `Element::refresh_layout()`；`Element::Text` 文档写明 spans/layout 双真值源的约束 |
+
+### 与 weaveui 的对照
+
+- **直接照搬**：`Blob<u8>` 字体数据、渲染器侧 `font_cache`、逐行 `line.bounds.min_y()` 平移、
+  作用域方法必需化、图片缩放/预乘工具从后端文件里拆出。
+- **weaveui 没有、本次额外修**：`font_index` 仍传 0（weaveui 亦如此）、`fit_scene` 的图层复合
+  顺序、SVG 控制字符、`compute_text_offset` 双实现、`Renderer` 之外的双真值源（改为
+  `refresh_layout` 的安全出口）。
+- **未跟进**：`Element::Text` 的 `color` 分离（weaveui 为了让排版缓存与颜色解耦加的字段）——
+  lievisual 没有测量缓存，加了会扩大 IR 面；`TextRun::split_at` 返回偏移对的签名（防御性改进，
+  当前调用点无漂移）。
+
+### 验证
+
+- `cargo test`：301 单测 + 8 doctest 全绿（新增多行文本、fit+图层、0 尺寸、`resize`、
+  XML 控制字符、重采样、图片 URI 复用等回归）。
+- `cargo clippy --all-targets`：零告警；`cargo doc --no-deps`：零 rustdoc 告警。
+
+### 遗留（未做）
+
+- `scene.rs`（约 2.9k 行）与 `svg.rs`（约 2.9k 行）仍可继续拆分（IR / 样式 / 颜色矩阵 /
+  混合模式映射）。
+- SVG 坐标统一 `{:.2}` 精度与 kurbo `to_svg()` 的全精度不一致（大坐标下亚像素级误差）。
+
+---
+
 ## 会话 3（2026-08-18）：Image 集成重构——pixmap 化、不做解码、依赖 feature gate
 
 ### 背景与计划

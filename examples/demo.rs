@@ -75,6 +75,7 @@ fn build_scene() -> Scene {
             Vec2::new(55.0, 28.0),
             0.5,
             FillStrokeStyle {
+                blend: None,
                 fill: Some(linear.clone().into()),
                 stroke: Some(Stroke::new(Color::rgb(0x22, 0x22, 0x22), 1.5)),
             },
@@ -101,6 +102,7 @@ fn build_scene() -> Scene {
             lievisual::Rect::new(270.0, 30.0, 120.0, 70.0),
             14.0,
             FillStrokeStyle {
+                blend: None,
                 fill: Some(radial.into()),
                 stroke: Some(Stroke::new(Color::rgb(0x33, 0x33, 0x33), 1.0)),
             },
@@ -117,6 +119,7 @@ fn build_scene() -> Scene {
             Point::new(420.0, 200.0),
         ],
         FillStrokeStyle {
+            blend: None,
             fill: Some(Color::rgb(0x66, 0xcc, 0x66).into()),
             stroke: Some(Stroke::new(Color::rgb(0x22, 0x66, 0x22), 1.5)),
         },
@@ -159,6 +162,7 @@ fn build_scene() -> Scene {
 
     // ---------- pie 层（饼图 + 层内节点透明度分级） ----------
     let pie_style = |c: Color| FillStrokeStyle {
+        blend: None,
         fill: Some(c.into()),
         stroke: Some(Stroke::new(Color::WHITE, 1.5)),
     };

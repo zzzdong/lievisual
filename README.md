@@ -13,7 +13,8 @@ backends decide *how* — SVG, CPU-rasterized PNG, or (planned) GPU.
 
 </div>
 
-- Pure Rust, edition 2024, no unsafe; every backend enabled by default, no feature gates
+- Pure Rust, edition 2024, no unsafe; every backend enabled by default (no backend feature gates —
+  the only optional feature is `extra-image-codecs` for non-PNG decoding)
 - One IR, two backends with a single sizing contract: **the size given to a renderer is the
   output size** — `scale` is a pure density knob, never a silent enlargement
 - Text API mirrors Web Canvas (`textAlign` / `textBaseline` / `measureText`), so browser
@@ -81,6 +82,16 @@ cargo run --example demo   # writes demo.svg + demo.png
 - **Cross-backend text** — glyphs typeset once (parley) into a shared `TextLayout`; the SVG
   backend emits native `<text>`, the raster backend renders the layout. `register_font` is
   process-wide, visible to all threads.
+- **Stateless backend contract** — a `Renderer` keeps no drawing state: every draw call receives
+  a `DrawCtx` with the already-composed transform / colour matrix / anti-aliasing, and a node's
+  compositing effects are one `push_composite` / `pop_composite` pair. No stack to forget to
+  restore; the same shape as vello's stateless API.
+- **Per-shape blending** — `FillStrokeStyle::with_blend(BlendMode)` mixes a single primitive with
+  the backdrop (SVG: one wrapped `<g style="mix-blend-mode">`; raster: per-draw blend, reset after),
+  distinct from the isolating node-level `blend_mode`.
+- **Raster tuning** — `with_threads` / `with_quality(RenderQuality)` / `with_hint_cache` on the
+  raster backend (`multithreading` / `raster-quality` cargo features), plus `resize` for reusable
+  renderers.
 
 ## Backends
 
@@ -100,14 +111,15 @@ src/
   builder.rs    Ctx + Path2D (Canvas 2D superset)
   path.rs       PathOps: boolean ops / stroke-to-path / measure / offset-inset
   fit.rs        content bounds + fit_scene
-  render/       Renderer trait, SvgRenderer, VelloPixmapRenderer
+  sketch/       optional hand-drawn post-pass (jitter outlines + hachure fills)
+  render/       Renderer trait, SvgRenderer, VelloPixmapRenderer, raster utils
   pixmap.rs     self-contained RGBA8 bitmap + PNG encode/decode
 ```
 
 ## Testing
 
 ```sh
-cargo test   # 281 unit tests + 6 doc tests, incl. bug regressions & backend-contract locks
+cargo test   # 304 unit tests + 8 doc tests, incl. bug regressions & backend-contract locks
 ```
 
 ## License

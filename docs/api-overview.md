@@ -38,7 +38,9 @@
 
 ## 2. ① Builder 层（`builder::Ctx`）
 
-Canvas 风格**便捷构造**层：纯函数返回 `Element`，不引入可变状态、不新增 IR 类型。
+Canvas 风格**便捷构造**层：链式不可变、每个方法返回一个 `SceneNode`（= 图元 + 由
+`Ctx` 携带的节点属性 `z` / transform / opacity / clip / blend / mask / filter / name），
+不引入可变状态、不新增 IR 类型。
 
 ### 状态（可链式派生）
 
@@ -77,7 +79,8 @@ Canvas 风格**便捷构造**层：纯函数返回 `Element`，不引入可变�
 - `ColorMatrix`：4×5 色彩矩阵（`grayscale` / `saturate` / `hue_rotate` / `brightness` / `contrast` / `tint` 预设 + `then` 组合），经 `with_color_matrix` 挂在节点上。**烘进 paint 颜色**（两个后端同法，逐像素一致）；图片与作用域机械不受影响。
 - `antialias: Option<bool>`（`with_antialias`）：`None` 沿子树继承（默认开启），`false` 给硬边（SVG `shape-rendering="crispEdges"` / vello `aliasing_threshold = 0`）。
 - `CornerRadii`：圆角矩形的统一半径或四角半径；`Element::rounded_rect(rect, 3.0, style)` 仍接受标量。
-- `NodeScope`：节点与 `Layer` 共用的作用域描述；`Renderer::push_scope` / `pop_scope` 为其唯一实现（`render_layer` 与 `render_node` 共用）。
+- `NodeScope`：节点与 `Layer` 共用的作用域描述（IR 侧）；`NodeScope::composite()` 给出后端视角的
+  `Composite`（只含 clip/opacity/blend/mask/filter/name，transform/颜色矩阵/抗锯齿已折进 `DrawCtx`）。
 - `Scene::push(node)`：`Element: From<Element> → SceneNode` 自动转换。
 
 ### 3.2 `Element` 图元枚举
@@ -93,7 +96,8 @@ Canvas 风格**便捷构造**层：纯函数返回 `Element`，不引入可变�
   构造用 `LinearGradient::new` / `RadialGradient::new` / `SweepGradient::new`（或 `SweepGradient::full`），
   再用 `with_spread` 改扩展模式。`SweepGradient::sample(angle)` 可直接取某角度的颜色（SVG 端用它生成扇区）。
 - `Stroke`：颜色 + 宽度 + `LineCap` / `LineJoin` + 虚线（`dash_array` / `dash_offset`）+ `miter_limit`。
-- `FillStrokeStyle`：组合填充 + 描边。
+- `FillStrokeStyle`：组合填充 + 描边 + **逐图元混合**（`blend: Option<BlendMode>`，`with_blend()`
+  链式设置）。逐图元混合与节点级 `blend_mode`（隔离合成）语义不同，见 `blend` 字段文档。
 
 ---
 
@@ -103,13 +107,17 @@ Canvas 风格**便捷构造**层：纯函数返回 `Element`，不引入可变�
 
 - `RichSpan { text, style }`：样式化片段，排版/测量统一入口。
 - `TextStyle`：`color` / `font_size` / 字体族 / `align` / `baseline` / 装饰等。
-- `TextLayout → TextLine[] → TextRun[] → Glyph[]`；`TextRun` 含 `font_data: Arc<Vec<u8>>` + **`font_index: u32`**（PDF 嵌入字体用）。
+- `TextLayout → TextLine[] → TextRun[] → Glyph[]`；`TextRun` 含 `font_data:
+  parley::fontique::Blob<u8>`（内部 `Arc`，克隆零拷贝）+ **`font_index: u32`**（字体集合内的
+  face 索引，PDF 嵌入与栅格端共用）。
+- 字形坐标是**行内**偏移，行间位移只在 `TextLine::bounds` 里（渲染端必须叠加）。
 
 ### 入口函数
 
-- `layout_text(&[RichSpan], max_width) -> TextLayout`
+- `layout_text(&[RichSpan], max_width) -> Arc<TextLayout>`
 - `measure_text(...) -> TextMeasure`
-- `layout_metrics` / `compute_text_offset`（锚点偏移）
+- `layout_metrics` / `compute_text_offset`（锚点偏移；垂直分量与渲染端共用
+  `TextBaseline::anchor_offset`，只有一处实现）
 - `parse_generic_family` / `register_font` / `register_font_generic`（字体注册）
 
 ### 顶层 `pub use parley`
@@ -140,6 +148,8 @@ Canvas 风格**便捷构造**层：纯函数返回 `Element`，不引入可变�
 
 - `SvgRenderer`：SVG 字符串（矢量），文本回退 `<text>`，支持 `title` / `description` / `scale`；图片由位图 → PNG → data-URI 内嵌。
 - `VelloPixmapRenderer`：vello_cpu 栅格化 → lievisual 自有 `Pixmap`（非预乘 RGBA8）/ PNG 字节；图片直接消费 `pixmap` 像素（双线性缩放 + blit）。下游无需直接依赖 vello_cpu。
+  栅格调优入口：`with_threads(n)`（需 `multithreading` feature）、`with_quality(RenderQuality)`（`Quality`
+  需 `raster-quality` feature，否则退化为 `Speed`）、`with_hint_cache(n)`、`resize(w, h)`。
 
 ---
 

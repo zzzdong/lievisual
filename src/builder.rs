@@ -414,6 +414,7 @@ impl Ctx {
     /// Build a `FillStrokeStyle` from the default fill + stroke.
     fn fill_stroke(&self) -> FillStrokeStyle {
         FillStrokeStyle {
+            blend: None,
             fill: self.fill.clone(),
             stroke: self.stroke.clone(),
         }
@@ -550,6 +551,7 @@ impl Ctx {
         self.node(Element::rect(
             Rect::new(x, y, x + w, y + h),
             FillStrokeStyle {
+                blend: None,
                 fill: self.fill.clone(),
                 stroke: None,
             },
@@ -562,6 +564,7 @@ impl Ctx {
         self.node(Element::rect(
             Rect::new(x, y, x + w, y + h),
             FillStrokeStyle {
+                blend: None,
                 fill: None,
                 stroke: Some(self.stroke_or_default()),
             },
@@ -615,6 +618,7 @@ impl Ctx {
             Point::new(x, y),
             r,
             FillStrokeStyle {
+                blend: None,
                 fill: self.fill.clone(),
                 stroke: None,
             },
@@ -628,6 +632,7 @@ impl Ctx {
             Point::new(x, y),
             r,
             FillStrokeStyle {
+                blend: None,
                 fill: None,
                 stroke: Some(self.stroke_or_default()),
             },
@@ -714,6 +719,7 @@ impl Ctx {
         self.node(Element::Path {
             path: path.path.clone(),
             style: FillStrokeStyle {
+                blend: None,
                 fill: self.fill.clone(),
                 stroke: None,
             },
@@ -727,6 +733,7 @@ impl Ctx {
         self.node(Element::Path {
             path: path.path.clone(),
             style: FillStrokeStyle {
+                blend: None,
                 fill: None,
                 stroke: Some(self.stroke_or_default()),
             },
@@ -774,6 +781,7 @@ impl Ctx {
         self.node(Element::Path {
             path: path.outline(stroke, DEFAULT_TOLERANCE),
             style: FillStrokeStyle {
+                blend: None,
                 fill: Some(Fill::Solid(stroke.color)),
                 stroke: None,
             },

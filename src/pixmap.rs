@@ -71,8 +71,20 @@ impl Pixmap {
     }
 
     /// Encode to PNG bytes (`png` is a permanent dependency: RGBA8 → PNG).
+    ///
+    /// # Panics
+    ///
+    /// Panics when the encoder fails (I/O on an in-memory buffer, i.e. practically only on
+    /// allocation failure). Use [`Pixmap::try_to_png`] when the caller wants to handle that
+    /// itself instead of unwinding.
     #[must_use]
     pub fn to_png(&self) -> Vec<u8> {
+        self.try_to_png()
+            .expect("[lievisual] PNG encoding failed")
+    }
+
+    /// Non-panicking variant of [`Pixmap::to_png`].
+    pub fn try_to_png(&self) -> Result<Vec<u8>, String> {
         let mut out = Vec::with_capacity(self.pixels.len() + 64);
         {
             let mut enc = png::Encoder::new(&mut out, self.width, self.height);
@@ -80,12 +92,12 @@ impl Pixmap {
             enc.set_depth(png::BitDepth::Eight);
             let mut writer = enc
                 .write_header()
-                .expect("[lievisual] PNG encoding: write header failed");
+                .map_err(|e| format!("PNG encoding: write header failed: {e}"))?;
             writer
                 .write_image_data(&self.pixels)
-                .expect("[lievisual] PNG encoding: write image data failed");
+                .map_err(|e| format!("PNG encoding: write image data failed: {e}"))?;
         }
-        out
+        Ok(out)
     }
 
     /// Decode PNG bytes into RGBA8. Returns `None` for non-PNG input or decode failure.

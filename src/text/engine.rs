@@ -5,15 +5,7 @@ use parley::fontique::{Collection, CollectionOptions, SourceCache};
 use parley::style::FontFamily;
 use parley::{FontContext, LayoutContext, StyleProperty};
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
-
-// A font-byte cache shared across layouts: the key is the stable `id()` of parley's
-// `Blob` (unique per font). This avoids every Run `to_vec`-ing a whole font file
-// (potentially tens of MB), which would make memory blow up with text volume. Each
-// unique font is copied only once per process, and the rest of the Runs share it via
-// `Arc`.
-static FONT_BYTE_CACHE: OnceLock<Mutex<HashMap<u64, Arc<Vec<u8>>>>> = OnceLock::new();
 
 // Process-wide font **collection** (`shared: true` makes every clone observe later
 // registrations). Each thread's `FontContext` is built from a clone of it, so a font
@@ -136,7 +128,7 @@ fn build_rich_layout(
     }
 
     let mut layout = builder.build(&combined);
-    // Set alignment before line breaking (parley 0.13 applies it during break_all_lines).
+    // Set alignment before line breaking (parley applies it during break_all_lines).
     // Center/Right align multi-line within the block, Justify adjusts letter spacing.
     // The renderer's dx only positions the whole block relative to the anchor — the two
     // are orthogonal.
@@ -360,7 +352,7 @@ pub(crate) fn build_layout(
     push_text_style_defaults(&mut builder, style);
 
     let mut layout = builder.build(content);
-    // Set alignment before line breaking (parley 0.13 applies it during break_all_lines).
+    // Set alignment before line breaking (parley applies it during break_all_lines).
     // Center/Right align multi-line within the block, Justify adjusts letter spacing.
     // The renderer's dx only positions the whole block relative to the anchor — the two
     // are orthogonal.
@@ -462,7 +454,7 @@ fn extract_lines_from_parley(
 
         let mut glyph_data: Vec<(GlyphRaw, usize)> = Vec::new();
         #[allow(clippy::type_complexity)]
-        let mut run_infos: Vec<(Color, Arc<Vec<u8>>, u32, f32, bool, bool)> = Vec::new();
+        let mut run_infos: Vec<(Color, parley::fontique::Blob<u8>, u32, f32, bool, bool)> = Vec::new();
 
         // GlyphRun 的簇归属：parley 的 Run 是「字体级」运行，同一 Run 拆出的多个
         // GlyphRun（样式区间）共享它，`run().visual_clusters()` 迭代的是整个字体级
@@ -495,21 +487,11 @@ fn extract_lines_from_parley(
             for glyph_run in &glyph_runs[gr..group_end] {
                 let run = glyph_run.run();
                 let color = glyph_run.style().brush;
-                // Font bytes + collection index: bytes are deduplicated in cache by Blob::id().
+                // 字体字节 + 集合内索引。parley 的 `Blob<u8>` 内部就是 `Arc`：克隆只增加
+                // 引用计数，不再 `to_vec()` 复制整份字体（中文字体 10–20 MB）。
                 let font = run.font();
-                let blob = &font.data;
-                let font_id = blob.id();
+                let font_data = font.data.clone();
                 let font_index = font.index;
-                let font_arc = {
-                    let mut cache = FONT_BYTE_CACHE
-                        .get_or_init(|| Mutex::new(HashMap::new()))
-                        .lock()
-                        .expect("font cache poisoned");
-                    cache
-                        .entry(font_id)
-                        .or_insert_with(|| Arc::new(blob.data().to_vec()))
-                        .clone()
-                };
                 let font_size = run.font_size();
 
                 // Font weight / italic (needed by backends using system fonts such as SVG).
@@ -521,7 +503,7 @@ fn extract_lines_from_parley(
 
                 run_infos.push((
                     color,
-                    font_arc,
+                    font_data,
                     font_index,
                     font_size,
                     font_weight_bold,
@@ -882,68 +864,24 @@ pub fn parse_generic_family(name: &str) -> Option<parley::fontique::GenericFamil
     }
 }
 
+/// Anchor offset for a laid-out block: `(dx, dy)` to add to the layout origin so that the
+/// anchor (`align` / `baseline`) lands on the caller-given `position`.
+///
+/// **单一定义**：垂直分量直接取 `TextBaseline::anchor_offset`
+/// （见 [`crate::text::TextBaseline`]），两个渲染后端与 [`crate::fit::scene_bounds`] 用的是
+/// 同一个函数。此前这里另有一套实现（`Middle` 按 cap bounds、`Bottom` 按 logical bounds
+/// 计算），与后端实际绘制的字形位置存在偏差：下游用它画高亮框 / 命中区会和文字错开。
 pub fn compute_text_offset(
     layout: &TextLayout,
     align: TextAlign,
     baseline: TextBaseline,
 ) -> (f64, f64) {
-    let layout_width = layout.width;
-    let layout_height = layout.height;
-
     let x_offset = match align {
         TextAlign::Left | TextAlign::Justify => 0.0,
-        TextAlign::Center => -layout_width / 2.0,
-        TextAlign::Right => -layout_width,
+        TextAlign::Center => -layout.width / 2.0,
+        TextAlign::Right => -layout.width,
     };
-
-    let y_offset = match baseline {
-        TextBaseline::Top => 0.0,
-
-        // Visual centering: use cap bounds (baseline - cap_height → baseline).
-        // Mirrors CSS `text-box-edge: cap alphabetic`. cap_height is a
-        // font-level constant, so the offset does NOT jump when button text
-        // changes.
-        TextBaseline::Middle => {
-            let cb = layout.cap_bounds();
-            let vh = (cb.max_y() - cb.min_y()).max(0.0);
-            if vh > 0.0 {
-                -(cb.min_y() + vh / 2.0)
-            } else {
-                -layout_height / 2.0
-            }
-        }
-
-        // Bottom: use logical (content) bounds so descenders (g / y / p / q)
-        // are not clipped. Cap bounds would cut everything below the baseline.
-        TextBaseline::Bottom => {
-            let lb = layout.logical_bounds();
-            let vh = (lb.max_y() - lb.min_y()).max(0.0);
-            if vh > 0.0 {
-                -(lb.min_y() + vh)
-            } else {
-                -layout_height
-            }
-        }
-
-        TextBaseline::Alphabetic => -layout_metrics(layout).alphabetic_baseline,
-
-        TextBaseline::Hanging => {
-            let m = layout_metrics(layout);
-            if layout.lines.is_empty() {
-                -(layout_height * HANGING_ASCENT_RATIO)
-            } else {
-                -m.hanging_baseline
-            }
-        }
-        TextBaseline::Ideographic => {
-            let m = layout_metrics(layout);
-            if layout.lines.is_empty() {
-                -(layout_height * HANGING_ASCENT_RATIO)
-            } else {
-                -m.ideographic_baseline
-            }
-        }
-    };
-
+    // y-down：布局原点相对锚点整体上移 `anchor_offset`。
+    let y_offset = -baseline.anchor_offset(&layout_metrics(layout));
     (x_offset, y_offset)
 }
